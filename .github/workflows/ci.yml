@@ -52,3 +52,33 @@ jobs:
 
       - name: Test
         run: pnpm run test
+
+  publish-next:
+    if: github.event_name == 'push'
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Set next version
+        run: |
+          NEXT=$(node -p "require('./package.json').version.replace(/\d+$/, n => +n + 1)")
+          npm version "$NEXT-next.$(date -u +%Y%m%d%H%M%S)" --no-git-tag-version
+
+      - name: Publish
+        run: npm publish --tag next
