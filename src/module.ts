@@ -2,11 +2,40 @@ import { defineNuxtModule, addPlugin, createResolver, addServerPlugin, addImport
 import type { StorageMounts } from 'nitropack'
 import type { ServerOptions } from 'engine.io'
 import type { Server, Socket } from 'socket.io'
+import type { H3Event } from 'h3'
+import type { IncomingMessage } from 'node:http'
 import type { ReactiveRedisDriverOptions } from './drivers/redis'
 import type { RealtimeLimits } from './runtime/server/utils/guards'
 
 declare module 'nitropack' {
   interface NitroRuntimeHooks {
+    /**
+     * Authenticates a connection BEFORE the transport opens: on the Engine.IO polling
+     * handshake and on the WebSocket upgrade (before the 101 response). Set `ctx.user` to
+     * the verified principal; it becomes `socket.data.user` and is visible to every other
+     * hook and to `io.use()` middleware. Call `ctx.reject(reason)` or throw to refuse the
+     * connection (polling: 403, WebSocket: 401). With `auth: 'required'`, a connection whose
+     * `ctx.user` is still empty after all hooks ran is refused too.
+     *
+     * `ctx.event` is an h3 event built from the request, so `getCookie`, `getHeader` and
+     * `useSession` work. It has no usable response: do not call helpers that write one.
+     * The hook may run twice per connection (polling handshake, then WebSocket upgrade).
+     *
+     * @example
+     * ```ts
+     * nitroApp.hooks.hook('nuxt-realtime:authenticate', async (ctx) => {
+     *   const session = await getSession(ctx.event, { password })
+     *   ctx.user = session.data.user
+     * })
+     * ```
+     */
+    'nuxt-realtime:authenticate': (ctx: {
+      event: H3Event
+      req: IncomingMessage
+      transport: 'polling' | 'websocket'
+      user: unknown
+      reject: (reason?: string) => void
+    }) => void | Promise<void>
     /**
      * Called with the Socket.IO `Server` instance before it is bound to the
      * transport engine and before any `connection` handlers are registered.
@@ -34,8 +63,10 @@ declare module 'nitropack' {
      * are attached. Mutate `ctx.info` to attach real user data (e.g. looked up
      * from a session) to the connection registry entry.
      *
-     * This hook cannot reject the connection. Reject unauthenticated sockets
-     * in `nuxt-realtime:io`'s `io.use()` middleware instead, which runs earlier.
+     * `ctx.user` is the verified `socket.data.user`. Call `ctx.reject(reason)` to
+     * disconnect the socket; every message it sent meanwhile is dropped. With
+     * `auth: 'required'` a throwing hook rejects too (otherwise the error is only logged).
+     * Only runs when the client sent a `connectionId`.
      *
      * @example
      * ```ts
@@ -47,7 +78,7 @@ declare module 'nitropack' {
      * })
      * ```
      */
-    'nuxt-realtime:identify': (ctx: { connectionId: string, socket: Socket, info: Record<string, unknown> }) => void | Promise<void>
+    'nuxt-realtime:identify': (ctx: { connectionId: string, socket: Socket, user: unknown, reject: (reason?: string) => void, info: Record<string, unknown> }) => void | Promise<void>
 
     /**
      * Called before honoring a `lock:forceRelease` request. Set `ctx.allow = true`
@@ -146,6 +177,11 @@ declare module '#app' {
      * Runs again on every reconnect, so a fresh/refreshed token can be supplied
      * each time rather than baked in once at connect time.
      *
+     * `ctx.auth` is sent at Socket.IO CONNECT time, after the transport opened.
+     * `ctx.query` is sent as the Engine.IO handshake query, which the server's
+     * `nuxt-realtime:authenticate` hook can read (`getQuery(ctx.event)`) before the
+     * transport opens. Use it for a token the server must check up front.
+     *
      * @example
      * ```ts
      * // plugins/realtime-auth.client.ts
@@ -156,7 +192,7 @@ declare module '#app' {
      * })
      * ```
      */
-    'nuxt-realtime:auth': (ctx: { auth: Record<string, unknown> }) => void | Promise<void>
+    'nuxt-realtime:auth': (ctx: { auth: Record<string, unknown>, query: Record<string, string> }) => void | Promise<void>
   }
 }
 
@@ -180,6 +216,7 @@ declare module '@nuxt/schema' {
       }
       eventLogSize?: number
       lock: { defaultTtl: number | undefined, staleGraceMs: number }
+      auth?: 'required'
       limits?: Partial<RealtimeLimits>
     }
   }
@@ -218,6 +255,15 @@ export interface CleanupOptions {
 }
 
 export interface ModuleOptions {
+  /**
+   * `'required'` refuses every connection that no `nuxt-realtime:authenticate` hook
+   * identified (sets `ctx.user`), before the transport opens. Leave unset to keep the
+   * current behavior of accepting anonymous connections.
+   *
+   * @default undefined
+   */
+  auth?: 'required'
+
   /**
    * Abuse limits enforced per connection. Each can be raised or lowered.
    *
@@ -403,6 +449,7 @@ export default defineNuxtModule<ModuleOptions>({
     }
 
     nuxt.options.runtimeConfig.nuxtRealtime = {
+      ...{ auth: options.auth },
       limits: options.limits,
       redis: options.redis,
       socketio: {

@@ -1,3 +1,5 @@
+import { IncomingMessage } from 'node:http'
+import { Socket } from 'node:net'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createStorage, prefixStorage, type Storage } from 'unstorage'
 import memoryDriver from 'unstorage/drivers/memory'
@@ -20,7 +22,7 @@ describe('socketio plugin hardening', () => {
   let limits: Record<string, number> | undefined
   let connectionHandler: (socket: unknown) => void
   let engineOptions: { allowRequest: (req: unknown, fn: (err: unknown, ok: boolean) => void) => void }
-  let routeHandler: { websocket: { open: (peer: unknown) => void } }
+  let routeHandler: { websocket: { upgrade: (request: unknown) => Promise<Response | undefined> } }
   let rooms: Set<string>
   let toEmit: ReturnType<typeof vi.fn>
   let handlers: Record<string, Handler>
@@ -43,6 +45,7 @@ describe('socketio plugin hardening', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn((event: string, cb: (s: unknown) => void) => {
         if (event === 'connection') connectionHandler = cb
       })
@@ -50,7 +53,7 @@ describe('socketio plugin hardening', () => {
       IoServer.prototype.to = vi.fn(() => ({ emit: vi.fn() }))
       return { Server: IoServer }
     })
-    vi.doMock('h3', () => ({ defineEventHandler: (h: unknown) => h, getQuery: vi.fn(), createError: vi.fn() }))
+    vi.doMock('h3', () => ({ defineEventHandler: (h: unknown) => h, getQuery: vi.fn(), createError: vi.fn(), createEvent: vi.fn(() => ({})) }))
     vi.doMock('../utils/logger', () => ({
       createRealtimeLogger: () => ({ debug: vi.fn(), error: vi.fn(), warn: vi.fn() }),
     }))
@@ -82,6 +85,8 @@ describe('socketio plugin hardening', () => {
     socket = {
       id: 'socket-a',
       handshake: { auth: {} },
+      data: {},
+      disconnect: vi.fn(),
       rooms,
       emit: vi.fn(),
       join: vi.fn((r: string) => rooms.add(r)),
@@ -290,9 +295,58 @@ describe('socketio plugin hardening', () => {
     })
   })
 
+  describe('identification', () => {
+    function connectWith(id: string, auth: Record<string, unknown>) {
+      const h: Record<string, Handler> = {}
+      const s = { ...socket, id, handshake: { auth }, data: {} as Record<string, unknown>, emit: vi.fn(), disconnect: vi.fn(), rooms: new Set([id]), on: vi.fn((e: string, fn: Handler) => {
+        h[e] = fn
+      }) }
+      connectionHandler(s)
+      return { s, h }
+    }
+
+    it('does not process a message until identify has resolved', async () => {
+      let release!: () => void
+      hooks['nuxt-realtime:identify'] = [() => new Promise<void>((resolve) => {
+        release = resolve
+      })]
+      const { h } = connectWith('socket-2', { connectionId: 'conn-2' })
+
+      const callback = vi.fn()
+      const pending = h['storage:set']!({ key: 'early', value: 1 }, callback)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(callback).not.toHaveBeenCalled()
+      expect(await client.hasItem('early')).toBe(false)
+
+      release()
+      await pending
+      expect(callback).toHaveBeenCalledWith({ success: true, status: 'ok' })
+    })
+
+    it('identify reject() disconnects and drops every later message', async () => {
+      hooks['nuxt-realtime:identify'] = [(ctx: { reject: () => void }) => ctx.reject()]
+      const { s, h } = connectWith('socket-3', { connectionId: 'conn-3' })
+
+      const callback = vi.fn()
+      await h['storage:set']!({ key: 'late', value: 1 }, callback)
+
+      expect(s.disconnect).toHaveBeenCalledWith(true)
+      expect(callback).not.toHaveBeenCalled()
+      expect(await client.hasItem('late')).toBe(false)
+    })
+
+    it('exposes socket.data.user to identify', async () => {
+      const seen = vi.fn()
+      hooks['nuxt-realtime:identify'] = [(ctx: { user: unknown }) => seen(ctx.user)]
+      const h = connectWith('socket-4', { connectionId: 'conn-4' })
+      h.s.data.user = 'ignored-after-connect'
+      await vi.waitFor(() => expect(seen).toHaveBeenCalled())
+    })
+  })
+
   describe('cross-origin guard', () => {
     const allow = (headers: Record<string, string>) =>
-      new Promise<boolean>(resolve => engineOptions.allowRequest({ headers }, (_err, ok) => resolve(ok)))
+      new Promise<boolean>(resolve => engineOptions.allowRequest(Object.assign(new IncomingMessage(new Socket()), { headers }), (_err, ok) => resolve(ok)))
 
     it('accepts same-origin and non-browser requests, rejects cross-origin by default', async () => {
       expect(await allow({ host: 'app.test', origin: 'https://app.test' })).toBe(true)
@@ -308,14 +362,10 @@ describe('socketio plugin hardening', () => {
       expect(await allow({ host: 'rt.test', origin: 'https://evil.test' })).toBe(false)
     })
 
-    it('closes a cross-origin WebSocket upgrade before handing it to Engine.IO', () => {
-      const websocket = { close: vi.fn() }
-      routeHandler.websocket.open({
-        _internal: { nodeReq: { headers: { host: 'app.test', origin: 'https://evil.test' }, socket: {} } },
-        websocket,
-      })
+    it('rejects a cross-origin WebSocket upgrade with a 403 before the 101', async () => {
+      const response = await routeHandler.websocket.upgrade({ _req: { headers: { host: 'app.test', origin: 'https://evil.test' } } })
 
-      expect(websocket.close).toHaveBeenCalledWith(1008, 'Origin not allowed')
+      expect(response?.status).toBe(403)
     })
   })
 })

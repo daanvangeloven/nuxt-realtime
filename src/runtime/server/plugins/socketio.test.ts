@@ -30,6 +30,7 @@ describe('serverOptions passthrough', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn()
       IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
       return { Server: IoServer }
@@ -97,6 +98,7 @@ describe('custom socketio.path', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn()
       IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
       return { Server: IoServer }
@@ -163,6 +165,7 @@ describe('default socketio path', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn()
       IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
       return { Server: IoServer }
@@ -270,6 +273,7 @@ describe('nuxt-realtime:io hook', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn(() => order.push('bind'))
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn()
       IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
       return { Server: IoServer }
@@ -298,6 +302,7 @@ describe('nuxt-realtime:io hook', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn()
       IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
       return { Server: IoServer }
@@ -959,6 +964,7 @@ describe('devtools instrumentation', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn()
       IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
       return { Server: IoServer }
@@ -982,6 +988,7 @@ describe('devtools instrumentation', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn()
       IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
       return { Server: IoServer }
@@ -1007,6 +1014,7 @@ describe('devtools instrumentation', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
         if (event === 'connection') connectionHandler = cb
       })
@@ -1077,6 +1085,8 @@ describe('lock features: connectionId, rooms, ttl, meta, forceRelease', () => {
     return {
       id,
       handshake: { auth: connectionId ? { connectionId, connectionSecret } : {} },
+      data: {},
+      disconnect: vi.fn(),
       rooms,
       handlers,
       toEmits,
@@ -1114,6 +1124,7 @@ describe('lock features: connectionId, rooms, ttl, meta, forceRelease', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
         if (event === 'connection') connectionHandler = cb
       })
@@ -1274,7 +1285,7 @@ describe('lock features: connectionId, rooms, ttl, meta, forceRelease', () => {
 
     const { socket } = await connect('socket-a', 'conn-1')
 
-    expect(seen).toEqual([{ connectionId: 'conn-1', socket, info: {} }])
+    expect(seen).toEqual([{ connectionId: 'conn-1', socket, user: undefined, reject: expect.any(Function), info: {} }])
   })
 
   it('relays release meta verbatim in the lock:changed broadcast', async () => {
@@ -1389,6 +1400,8 @@ describe('presence', () => {
     return {
       id,
       handshake: { auth: connectionId ? { connectionId } : {} },
+      data: {},
+      disconnect: vi.fn(),
       rooms,
       handlers,
       toEmits,
@@ -1422,6 +1435,7 @@ describe('presence', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
         if (event === 'connection') connectionHandler = cb
       })
@@ -1589,6 +1603,8 @@ describe('rooms', () => {
     return {
       id,
       handshake: { auth: connectionId ? { connectionId } : {} },
+      data: {},
+      disconnect: vi.fn(),
       rooms,
       handlers,
       join: vi.fn((room: string) => rooms.add(room)),
@@ -1617,6 +1633,7 @@ describe('rooms', () => {
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
         if (event === 'connection') connectionHandler = cb
       })

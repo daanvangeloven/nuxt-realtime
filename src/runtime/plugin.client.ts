@@ -69,27 +69,48 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
   const logger = useRealtimeLogger()
   const connectionId = ref(getOrCreateConnectionId())
 
+  // The hook runs before every attempt. `auth` is only read by Socket.IO at CONNECT time, after
+  // the transport opened, so the server's pre-handshake `nuxt-realtime:authenticate` hook can
+  // only see `query` (the Engine.IO handshake query).
+  async function runAuthHook() {
+    const ctx = { auth: { connectionId: connectionId.value } as Record<string, unknown>, query: {} as Record<string, string> }
+    try {
+      await nuxtApp.hooks.callHook('nuxt-realtime:auth', ctx)
+    }
+    catch (error) {
+      logger.error('nuxt-realtime:auth hook failed:', error)
+    }
+    if (typeof ctx.auth.connectionId === 'string') {
+      connectionId.value = ctx.auth.connectionId
+    }
+    return ctx
+  }
+
+  let firstRun: Awaited<ReturnType<typeof runAuthHook>> | undefined
+
   // Defaults to window.location.host if no socket url is provided
   const socket: RealtimeSocket = io(socketUrl, {
     path: socketPath || '/socket.io',
-    autoConnect: true,
+    // Connected below, once the hook has supplied the handshake query.
+    autoConnect: false,
     // Re-invoked by socket.io-client on every (re)connection attempt, so a
     // registered `nuxt-realtime:auth` hook can supply a fresh/refreshed token
     // each time rather than one baked in at initial connect.
     auth: async (cb) => {
-      const ctx = { auth: { connectionId: connectionId.value } as Record<string, unknown> }
-      try {
-        await nuxtApp.hooks.callHook('nuxt-realtime:auth', ctx)
-      }
-      catch (error) {
-        logger.error('nuxt-realtime:auth hook failed:', error)
-      }
-      if (typeof ctx.auth.connectionId === 'string') {
-        connectionId.value = ctx.auth.connectionId
-      }
+      const ctx = firstRun ?? await runAuthHook()
+      firstRun = undefined
+      // ponytail: reconnects read the query this hook run just stored, i.e. it is applied one
+      // attempt late. A token that expired in between is refused once, then the retry succeeds.
+      socket.io.opts.query = ctx.query
       const connectionSecret = typeof ctx.auth.connectionId === 'string' ? readConnectionSecret(ctx.auth.connectionId) : undefined
       cb(connectionSecret ? { ...ctx.auth, connectionSecret } : ctx.auth)
     },
+  })
+
+  runAuthHook().then((ctx) => {
+    firstRun = ctx
+    socket.io.opts.query = ctx.query
+    socket.connect()
   })
 
   socket.on('connection:identity', ({ connectionId: id, secret }) => {

@@ -72,6 +72,7 @@ describe('storage:get/set/subscribe reject every internal prefix and invalid key
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
         if (event === 'connection') connectionHandler = cb
       })
@@ -195,6 +196,7 @@ describe('storage:get/set/subscribe still work for ordinary, non-underscore-pref
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
         if (event === 'connection') connectionHandler = cb
       })
@@ -292,6 +294,8 @@ describe('mount isolation: a client cannot forge module state through storage:se
     return {
       id,
       handshake: { auth: connectionId ? { connectionId } : {} },
+      data: {},
+      disconnect: vi.fn(),
       rooms,
       handlers,
       join: vi.fn((room: string) => rooms.add(room)),
@@ -319,6 +323,7 @@ describe('mount isolation: a client cannot forge module state through storage:se
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
         if (event === 'connection') connectionHandler = cb
       })
@@ -401,6 +406,8 @@ describe('cleanup job releases idle locks through releaseLock(), not just the le
     return {
       id,
       handshake: { auth: connectionId ? { connectionId } : {} },
+      data: {},
+      disconnect: vi.fn(),
       rooms,
       handlers,
       join: vi.fn((room: string) => rooms.add(room)),
@@ -430,6 +437,7 @@ describe('cleanup job releases idle locks through releaseLock(), not just the le
     vi.doMock('socket.io', () => {
       const IoServer = vi.fn()
       IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
       IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
         if (event === 'connection') connectionHandler = cb
       })

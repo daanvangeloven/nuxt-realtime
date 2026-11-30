@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { Socket } from 'socket.io-client'
 
-let hookHandlers: Array<(ctx: { auth: Record<string, unknown> }) => void | Promise<void>>
+let hookHandlers: Array<(ctx: { auth: Record<string, unknown>, query: Record<string, string> }) => void | Promise<void>>
 let mockSocketUrl: string
 let loggerErrorSpy: ReturnType<typeof vi.fn>
 
@@ -33,17 +33,20 @@ describe('plugin.client - auth passthrough', () => {
   let io: Server
   let httpServer: ReturnType<typeof createServer>
   let capturedAuth: Record<string, unknown> | undefined
+  let capturedQuery: Record<string, unknown> | undefined
 
   beforeEach(async () => {
     vi.resetModules()
     hookHandlers = []
     capturedAuth = undefined
+    capturedQuery = undefined
     loggerErrorSpy = vi.fn()
 
     httpServer = createServer()
     io = new Server(httpServer)
     io.use((socket, next) => {
       capturedAuth = socket.handshake.auth as Record<string, unknown>
+      capturedQuery = socket.handshake.query as Record<string, unknown>
       next()
     })
     io.on('connection', () => {})
@@ -66,7 +69,7 @@ describe('plugin.client - auth passthrough', () => {
         callHook: vi.fn(async (name: string, ctx: unknown) => {
           if (name === 'nuxt-realtime:auth') {
             for (const handler of hookHandlers) {
-              await handler(ctx as { auth: Record<string, unknown> })
+              await handler(ctx as { auth: Record<string, unknown>, query: Record<string, string> })
             }
           }
         }),
@@ -107,6 +110,24 @@ describe('plugin.client - auth passthrough', () => {
     await new Promise<void>(resolve => socket.on('connect', resolve))
 
     expect(capturedAuth).toEqual({ connectionId: 'custom-connection-id' })
+
+    socket.close()
+  })
+
+  it('sends ctx.query as the handshake query on the first connection', async () => {
+    hookHandlers.push((ctx) => {
+      ctx.query.token = 'abc'
+    })
+    let engineQuery: Record<string, unknown> | undefined
+    io.engine.on('connection', (raw: { request: { _query: Record<string, unknown> } }) => {
+      engineQuery = raw.request._query
+    })
+
+    const socket = await loadPlugin()
+    await new Promise<void>(resolve => socket.on('connect', resolve))
+
+    expect(engineQuery).toMatchObject({ token: 'abc' })
+    expect(capturedQuery).toMatchObject({ token: 'abc' })
 
     socket.close()
   })

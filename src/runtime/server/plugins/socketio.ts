@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import type { Duplex } from 'node:stream'
 import type { StorageValue } from 'unstorage'
-import type { IncomingMessage, ServerResponse } from 'node:http'
 import { defineNitroPlugin, useStorage, useRuntimeConfig } from 'nitropack/runtime'
 import { Server as Engine, type ServerOptions } from 'engine.io'
 import { Server } from 'socket.io'
 import { defineEventHandler, getQuery, createError } from 'h3'
+import { createTransport } from '../utils/transport'
 import { createRealtimeLogger } from '../utils/logger'
 import { claimLock, getLockOwner, getLockOwnerInfo, getLockRoom, getLocksOwnedBy, getRoomKeys, releaseLock, touchLease } from '../utils/lock'
 import type { PubSubDriver } from '../utils/pubsub'
@@ -15,25 +14,6 @@ import { getPresenceSnapshot, getRoomsForConnection as getPresenceRoomsForConnec
 import { getRoomsForConnection, isRoomMember, joinRoom, leaveRoom } from '../utils/room-registry'
 import type { LockClaimPayload, LockReleasePayload, LockRoomSnapshot, PresenceJoinPayload } from '../../types'
 import { devtoolsState, createEventLog, getConnectionSummaries, getStorageSnapshot, getLockSnapshot, getPresenceOverview, getRoomMembershipSnapshot, type DevtoolsEventType, type DevtoolsIoLike } from '../utils/devtools-state'
-
-// Nitro/h3/crossws don't expose typed access to the underlying Node.js objects,
-// but Engine.IO requires them. These interfaces document the internal properties we rely on.
-interface NodeEvent {
-  node: { req: IncomingMessage, res: ServerResponse }
-  _handled: boolean
-}
-
-interface WebSocketPeer {
-  _internal: { nodeReq: IncomingMessage & { socket: Duplex } }
-  websocket: WebSocket
-}
-
-// Engine.IO's prepare() and onWebSocket() are private in its type definitions,
-// but are needed to bridge Nitro's WebSocket handling with Engine.IO.
-interface EngineWithInternals {
-  prepare: (req: IncomingMessage) => void
-  onWebSocket: (req: IncomingMessage, socket: Duplex, websocket: WebSocket) => void
-}
 
 const EVENT_CHANNEL = 'nuxt-realtime:events'
 const LEASE_PREFIX = '_lease:'
@@ -98,13 +78,21 @@ export default defineNitroPlugin(async (nitroApp) => {
     }
   }
 
+  const authRequired = (config as { nuxtRealtime?: { auth?: string } }).nuxtRealtime?.auth === 'required'
+
   const io = new Server()
-  // Cross-site WebSocket hijacking guard, applied to polling (via Engine.IO) and to the
-  // WebSocket upgrade below (which bypasses Engine.IO's own verify step).
+  // Cross-site WebSocket hijacking guard plus authentication, applied to polling (via
+  // Engine.IO's allowRequest) and to the WebSocket upgrade (crossws `upgrade`, before the 101).
   const corsOrigin = (serverOptions?.cors as { origin?: Parameters<typeof isOriginAllowed>[1] } | undefined)?.origin
-  const allowRequest: NonNullable<ServerOptions['allowRequest']> = serverOptions?.allowRequest
+  const checkOrigin: NonNullable<ServerOptions['allowRequest']> = serverOptions?.allowRequest
     ?? ((req, fn) => fn(null, isOriginAllowed(req, corsOrigin)))
-  const engine = new Engine({ ...serverOptions, allowRequest })
+  const transport = createTransport({
+    checkOrigin,
+    runAuthHook: ctx => nitroApp.hooks.callHook('nuxt-realtime:authenticate', ctx),
+    authRequired,
+    logger,
+  })
+  const engine = new Engine({ ...serverOptions, allowRequest: transport.allowRequest })
 
   if (devtoolsEnabled) {
     devtoolsState.io = io as unknown as DevtoolsIoLike
@@ -219,11 +207,23 @@ export default defineNitroPlugin(async (nitroApp) => {
     await pubsub?.dispose()
   })
 
+  // Registered before the app's `nuxt-realtime:io` middleware so it, and every hook, sees a
+  // server-owned `socket.data.user` taken from the verified handshake request.
+  io.use((socket, next) => {
+    socket.data.user = transport.userFor(socket.request)
+    next()
+  })
+
   await nitroApp.hooks.callHook('nuxt-realtime:io', io)
 
   io.bind(engine)
 
   io.on('connection', (socket) => {
+    // An app middleware may have cleared the user the transport verified.
+    if (authRequired && socket.data.user == null) {
+      socket.disconnect(true)
+      return
+    }
     logger.debug('Client connected:', socket.id)
     record('connect', socket.id)
 
@@ -247,14 +247,31 @@ export default defineNitroPlugin(async (nitroApp) => {
     // resolves) would arrive with no listener and be silently dropped. Every handler below that
     // touches `identity`/`connectionId` awaits this first; it resolves near-instantly when no
     // connectionId was supplied.
+    let identityRejected = false
     const identityReady = (async () => {
       if (!connectionId) return
-      const identifyCtx = { connectionId, socket, info: {} as Record<string, unknown> }
+      const identifyCtx = {
+        connectionId,
+        socket,
+        user: socket.data.user as unknown,
+        reject(reason?: string) {
+          identityRejected = true
+          logger.warn(`nuxt-realtime:identify rejected ${socket.id}${reason ? `: ${reason}` : ''}`)
+        },
+        info: {} as Record<string, unknown>,
+      }
       try {
         await nitroApp.hooks.callHook('nuxt-realtime:identify', identifyCtx)
       }
       catch (error) {
         logger.error('nuxt-realtime:identify hook failed:', error)
+        // With required auth a failing identity check must not leave the socket in the room.
+        if (authRequired) identityRejected = true
+      }
+      if (identityRejected) {
+        connectionId = undefined
+        socket.disconnect(true)
+        return
       }
       // A host app's identify hook can rebind connectionId to its own verified principal (e.g.
       // derived from a session/JWT) instead of the raw client-supplied value, so a spoofed
@@ -306,6 +323,9 @@ export default defineNitroPlugin(async (nitroApp) => {
           return
         }
         try {
+          // No handler may act before identification finished, or after it was rejected.
+          await identityReady
+          if (identityRejected) return
           await handler(payload, typeof callback === 'function' ? callback as Ack : undefined)
         }
         catch (error) {
@@ -937,31 +957,7 @@ export default defineNitroPlugin(async (nitroApp) => {
     }, interval)
   }
 
-  const engineWithInternals = engine as unknown as EngineWithInternals
-  // There currently is no better way to use socket.io with crossws
-  // https://socket.io/how-to/use-with-nuxt#hook-the-socketio-server
-  // https://github.com/h3js/crossws/issues/138
-  nitroApp.router.use(socketRoutePath, defineEventHandler({
-    handler(event: unknown) {
-      const nodeEvent = event as unknown as NodeEvent
-      engine.handleRequest(nodeEvent.node.req as Parameters<Engine['handleRequest']>[0], nodeEvent.node.res)
-      nodeEvent._handled = true
-    },
-    websocket: {
-      open(peer: unknown) {
-        const { _internal, websocket } = peer as unknown as WebSocketPeer
-        allowRequest(_internal.nodeReq, (error, allowed) => {
-          if (error || !allowed) {
-            logger.warn('Rejected WebSocket upgrade: origin not allowed')
-            websocket.close(1008, 'Origin not allowed')
-            return
-          }
-          engineWithInternals.prepare(_internal.nodeReq)
-          engineWithInternals.onWebSocket(_internal.nodeReq, _internal.nodeReq.socket, websocket)
-        })
-      },
-    },
-  }))
+  nitroApp.router.use(socketRoutePath, transport.createHandler(engine))
 
   // Dumps all storage/connections/locks for the DevTools "Realtime" tab, so gate on the
   // build-time dev flag too, since devtoolsEnabled is public runtime config and can be
