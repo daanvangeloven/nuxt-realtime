@@ -42,7 +42,7 @@ describe('guard and useRealtimeServer', () => {
       logger: { error: vi.fn() },
     } as unknown as RealtimeContext)
     selfEmit = vi.fn()
-    socket = { id: 's1', data: { user: { id: 'u1' } }, to: vi.fn(() => ({ emit: selfEmit })) } as unknown as Socket
+    socket = { id: 's1', rooms: new Set(['s1']), data: { user: { id: 'u1' } }, to: vi.fn(() => ({ emit: selfEmit })) } as unknown as Socket
     registerSocket(socket, { ready, rejected: () => rejected, identity: () => 'conn-1', writtenKeys: new Set() })
   }
 
@@ -100,6 +100,19 @@ describe('guard and useRealtimeServer', () => {
     await guard(socket, { kind: 'publish', name: 'c' })
     await guard(socket, { kind: 'publish', name: 'c' })
     expect(await guard(socket, { kind: 'publish', name: 'c' })).toEqual({ allowed: false, reason: 'Rate limit exceeded' })
+  })
+
+  it('meters allowed writes against maxKeysPerSocket and subscriptions against room capacity', async () => {
+    limits = { ...DEFAULT_LIMITS, maxKeysPerSocket: 2 }
+    init()
+    expect((await guard(socket, { kind: 'write', name: 'a' })).allowed).toBe(true)
+    expect((await guard(socket, { kind: 'write', name: 'b' })).allowed).toBe(true)
+    expect(await guard(socket, { kind: 'write', name: 'c' })).toEqual({ allowed: false, reason: 'Too many keys written by this connection' })
+    expect((await guard(socket, { kind: 'write', name: 'a' })).allowed).toBe(true)
+
+    socket.rooms.add('event:joined')
+    expect(await guard(socket, { kind: 'subscribe', name: 'new' })).toEqual({ allowed: false, reason: 'Too many subscriptions on this connection' })
+    expect((await guard(socket, { kind: 'subscribe', name: 'joined' })).allowed).toBe(true)
   })
 
   it('waits for identification before deciding', async () => {

@@ -84,8 +84,10 @@ export interface PresenceChangedPayload {
   room: string
   /** Opaque connection identifier of the member, never a raw socket.id. */
   connectionId: string
-  /** null means this connectionId left the room. */
+  /** The projected info; may be null for a member that is present (e.g. `auth: 'required'` without a `publicInfo` hook). */
   info: unknown | null
+  /** Set when this connectionId left the room. */
+  left?: true
 }
 
 export type PresenceSnapshot = Record<string, unknown>

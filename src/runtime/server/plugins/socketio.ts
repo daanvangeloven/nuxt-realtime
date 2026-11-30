@@ -112,7 +112,14 @@ export default defineNitroPlugin(async (nitroApp) => {
   const registry = createConnectionRegistry(internal, { staleGraceMs })
 
   const instanceId = pubsub?.instanceId ?? randomUUID()
-  const instanceTimeoutMs = (config as { nuxtRealtime?: { instanceTimeoutMs?: number } }).nuxtRealtime?.instanceTimeoutMs ?? 30_000
+  const sweepInterval = Math.max(1000, staleGraceMs / 3)
+  // A peer's heartbeat can go unseen for its own tick plus ours (each up to +10% jitter).
+  const minInstanceTimeoutMs = Math.ceil(sweepInterval * 2.5)
+  const configuredInstanceTimeoutMs = (config as { nuxtRealtime?: { instanceTimeoutMs?: number } }).nuxtRealtime?.instanceTimeoutMs ?? 30_000
+  if (configuredInstanceTimeoutMs < minInstanceTimeoutMs) {
+    logger.warn(`instanceTimeoutMs (${configuredInstanceTimeoutMs}) is shorter than two sweep ticks; using ${minInstanceTimeoutMs} so live instances are not judged dead.`)
+  }
+  const instanceTimeoutMs = Math.max(configuredInstanceTimeoutMs, minInstanceTimeoutMs)
   let heartbeatReady: Promise<void> | undefined
   // Reset on failure so the next connection retries instead of reusing the rejection.
   const ensureHeartbeat = () => heartbeatReady ??= writeInstanceHeartbeat(internal, instanceId).catch((error) => {
@@ -244,8 +251,7 @@ export default defineNitroPlugin(async (nitroApp) => {
     // The identify/reclaim work below is async, but event listeners must be registered
     // synchronously on connection or events a client emits right after connecting (before this
     // resolves) would arrive with no listener and be silently dropped. Every handler below that
-    // touches `identity`/`connectionId` awaits this first; it resolves near-instantly when no
-    // connectionId was supplied.
+    // touches `identity`/`connectionId` awaits this first.
     let identityRejected = false
     const rejectIdentity = () => {
       identityRejected = true
@@ -253,9 +259,9 @@ export default defineNitroPlugin(async (nitroApp) => {
       socket.disconnect(true)
     }
     const identityReady = (async () => {
-      if (!connectionId) return
+      // Always runs, so omitting connectionId cannot skip a rejecting hook.
       const identifyCtx = {
-        connectionId,
+        connectionId: connectionId ?? socket.id,
         socket,
         user: socket.data.user as unknown,
         reject(reason?: string) {
@@ -280,8 +286,9 @@ export default defineNitroPlugin(async (nitroApp) => {
       // derived from a session/JWT) instead of the raw client-supplied value, so a spoofed
       // handshake connectionId can be rejected/replaced before it's used for anything.
       if (typeof identifyCtx.connectionId === 'string' && identifyCtx.connectionId.length > 0) {
-        connectionId = identifyCtx.connectionId
+        connectionId = identifyCtx.connectionId === socket.id ? undefined : identifyCtx.connectionId
       }
+      if (!connectionId) return
       // Must exist before the first record naming this instance, or peers think it is dead.
       await ensureHeartbeat()
       const reclaimed = await registry.reclaim(connectionId, socket.id, connectionSecret, instanceId)
@@ -697,7 +704,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         presenceRooms.delete(room)
         socket.leave(`presence:${room}`)
         if (existed) {
-          await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId: identity, info: null }, socket)
+          await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId: identity, info: null, left: true }, socket)
           record('presence:leave', socket.id, room)
         }
         if (callback) callback({ success: true })
@@ -795,7 +802,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         await Promise.all([...presenceRooms].map(async (room) => {
           const existed = await leavePresence(internal, room, socket.id)
           if (existed) {
-            await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId: socket.id, info: null }, socket)
+            await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId: socket.id, info: null, left: true }, socket)
           }
         }))
         await Promise.all([...joinedRooms].map(async (roomId) => {
@@ -921,7 +928,6 @@ export default defineNitroPlugin(async (nitroApp) => {
   // of which server instance saw the disconnect vs. which one sees the reconnect, and survives
   // a server restart mid-grace-period (a fresh process just resumes sweeping).
   {
-    const sweepInterval = Math.max(1000, staleGraceMs / 3)
     const jitter = sweepInterval * 0.1
     const interval = sweepInterval + Math.random() * jitter * 2 - jitter
 

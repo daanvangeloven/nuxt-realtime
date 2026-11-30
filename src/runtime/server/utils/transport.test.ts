@@ -81,14 +81,14 @@ async function start(opts: { authRequired?: boolean } = {}) {
 
   /** Raw WebSocket handshake: resolves with the HTTP status, or 101 when it opened. */
   function rawUpgrade(headers: Record<string, string> = {}) {
-    return new Promise<number>((resolve) => {
+    return new Promise<number>((resolve, reject) => {
       const ws = new WebSocket(`${url.replace('http', 'ws')}/socket.io/?EIO=4&transport=websocket`, { headers })
       ws.on('open', () => {
         resolve(101)
         ws.close()
       })
       ws.on('unexpected-response', (_req, res) => resolve(res.statusCode!))
-      ws.on('error', () => {})
+      ws.on('error', reject)
     })
   }
 
@@ -120,13 +120,13 @@ describe('transport authentication', () => {
 
     expect(await t.attempt(['polling'], headers)).toBe('connected:polling')
     expect(await t.attempt(['websocket'], headers)).toBe('connected:websocket')
+    const before = t.calls.length
     expect(await t.attempt(['polling', 'websocket'], headers)).toBe('connected:websocket')
 
     await vi.waitFor(() => expect(t.seen).toHaveLength(3))
     expect(t.seen.map(s => s.user)).toEqual([{ id: 'bob' }, { id: 'bob' }, { id: 'bob' }])
     // The upgrade went through the hook as well as the handshake.
-    expect(t.calls.map(c => c.transport)).toContain('websocket')
-    expect(t.calls.filter(c => c.transport === 'polling').length).toBeGreaterThanOrEqual(2)
+    expect(t.calls.slice(before).map(c => c.transport)).toEqual(['polling', 'websocket'])
   })
 
   it('reject() refuses even with auth off, and a throwing hook refuses', async () => {

@@ -61,15 +61,14 @@ declare module 'nitropack' {
     'nuxt-realtime:io': (io: Server) => void | Promise<void>
 
     /**
-     * Called once per connection, right after a client-supplied `connectionId`
-     * is read from the handshake, before any `lock:*`/`storage:*` listeners
-     * are attached. Mutate `ctx.info` to attach real user data (e.g. looked up
+     * Called once per connection, before any of its `lock:*`/`storage:*` messages
+     * are handled. `ctx.connectionId` is the client-supplied one, or `socket.id`
+     * when the client sent none or an invalid one. Mutate `ctx.info` to attach real user data (e.g. looked up
      * from a session) to the connection registry entry.
      *
      * `ctx.user` is the verified `socket.data.user`. Call `ctx.reject(reason)` to
      * disconnect the socket; every message it sent meanwhile is dropped. With
      * `auth: 'required'` a throwing hook rejects too (otherwise the error is only logged).
-     * Only runs when the client sent a `connectionId`.
      *
      * @example
      * ```ts
@@ -151,7 +150,7 @@ declare module 'nitropack' {
      * @example
      * ```ts
      * nitroApp.hooks.hook('nuxt-realtime:canSubscribe', (ctx) => {
-     *   if (ctx.kind === 'event') ctx.allow = !ctx.name.startsWith('admin:')
+     *   if (ctx.kind === 'event') ctx.allow = !ctx.name.startsWith('admin:') && ctx.name !== '*'
      * })
      * ```
      */
@@ -432,7 +431,7 @@ export interface ModuleOptions {
    * Multi-instance only. Each server instance writes a liveness timestamp every sweep tick; a
    * connection owned by an instance whose timestamp is older than this (ms), or missing, is
    * treated as disconnected: after `lock.staleGraceMs` its locks, presence and rooms are released.
-   * Keep it well above the sweep interval (`lock.staleGraceMs / 3`, at least 1 s).
+   * Raised (with a warning) to 2.5× the sweep interval (`lock.staleGraceMs / 3`, at least 1 s) when set lower.
    * @default 30_000
    */
   instanceTimeoutMs?: number

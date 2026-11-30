@@ -151,7 +151,7 @@ function suite(name: string, getEnv: () => Env) {
       await wait(350)
       // A is now past the threshold; B keeps heartbeating through its own sweeps.
       await b.sweep.sweepConnections(deps)
-      expect((await registry.lookup('dead-conn'))?.staleAt).not.toBeNull()
+      expect(await registry.lookup('dead-conn')).toMatchObject({ staleAt: expect.any(Number) })
       await wait(150)
       await b.sweep.sweepConnections(deps)
       await wait(300)

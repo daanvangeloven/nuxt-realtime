@@ -64,40 +64,41 @@ export async function sweepConnections(deps: SweepDeps): Promise<void> {
   }
 
   for (const connectionId of await registry.listIds()) {
-    let record = await registry.lookup(connectionId)
+    const record = await registry.lookup(connectionId)
     if (!record) continue
 
-    if (record.staleAt === null && record.instanceId && record.instanceId !== instanceId
-      && await isInstanceDead(internal, instanceId, record.instanceId, instanceTimeoutMs)) {
+    const foreign = !!record.instanceId && record.instanceId !== instanceId
+    if (record.staleAt === null && foreign
+      && await isInstanceDead(internal, instanceId, record.instanceId!, instanceTimeoutMs)) {
       // No-op if a reclaim changed the socketId meanwhile.
       await registry.markStale(connectionId, record.socketId)
       continue
     }
     if (!registry.isGraceExpired(record)) continue
+    // A live peer cleans up its own records: it may still hold the socket and revive it.
+    if (foreign && !await isInstanceDead(internal, instanceId, record.instanceId!, instanceTimeoutMs)) continue
 
-    const keys = await getLocksOwnedBy(internal, connectionId)
-    await Promise.all(keys.map(async (key) => {
-      const room = await getLockRoom(internal, key)
-      if (await releaseLock(internal, key, connectionId)) await emitLockChanged(key, room, { owner: null })
-    }))
-
-    const presenceRoomsHeld = await getPresenceRoomsForConnection(internal, connectionId)
-    await Promise.all(presenceRoomsHeld.map(async (room) => {
-      if (await leavePresence(internal, room, connectionId)) {
-        await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId, info: null })
-      }
-    }))
-
-    const memberOfRooms = await getRoomsForConnection(internal, connectionId)
-    await Promise.all(memberOfRooms.map(async (roomId) => {
-      const { left, nowEmpty } = await leaveRoom(internal, roomId, connectionId)
-      if (left && nowEmpty) await onRoomEmpty(roomId)
-    }))
-
-    // A reconnect may have reclaimed the id while the releases above ran.
-    record = await registry.lookup(connectionId)
-    if (record && registry.isGraceExpired(record)) {
-      await registry.remove(connectionId)
-    }
+    await registry.expire(connectionId, `sweep:${instanceId}`, () => releaseConnection(internal, connectionId, onRoomEmpty))
   }
+}
+
+async function releaseConnection(internal: Storage, connectionId: string, onRoomEmpty: SweepDeps['onRoomEmpty']): Promise<void> {
+  const keys = await getLocksOwnedBy(internal, connectionId)
+  await Promise.all(keys.map(async (key) => {
+    const room = await getLockRoom(internal, key)
+    if (await releaseLock(internal, key, connectionId)) await emitLockChanged(key, room, { owner: null })
+  }))
+
+  const presenceRoomsHeld = await getPresenceRoomsForConnection(internal, connectionId)
+  await Promise.all(presenceRoomsHeld.map(async (room) => {
+    if (await leavePresence(internal, room, connectionId)) {
+      await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId, info: null, left: true })
+    }
+  }))
+
+  const memberOfRooms = await getRoomsForConnection(internal, connectionId)
+  await Promise.all(memberOfRooms.map(async (roomId) => {
+    const { left, nowEmpty } = await leaveRoom(internal, roomId, connectionId)
+    if (left && nowEmpty) await onRoomEmpty(roomId)
+  }))
 }

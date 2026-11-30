@@ -1535,7 +1535,7 @@ describe('presence', () => {
     expect(a.socket.toEmits).toContainEqual({
       rooms: ['presence:project-42'],
       event: 'presence:changed',
-      data: { room: 'project-42', connectionId: 'conn-1', info: null },
+      data: { room: 'project-42', connectionId: 'conn-1', info: null, left: true },
     })
   })
 
@@ -1577,7 +1577,7 @@ describe('presence', () => {
     expect(ioEmits).toContainEqual({
       rooms: ['presence:project-42'],
       event: 'presence:changed',
-      data: { room: 'project-42', connectionId: 'conn-1', info: null },
+      data: { room: 'project-42', connectionId: 'conn-1', info: null, left: true },
     })
   }, 10_000)
 

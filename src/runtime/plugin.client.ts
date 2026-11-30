@@ -84,30 +84,33 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
     return ctx
   }
 
-  let firstRun: Awaited<ReturnType<typeof runAuthHook>> | undefined
+  let authCtx: ReturnType<typeof runAuthHook>
+  // Engine.IO reads `opts.query` when the transport opens, so it has to be set before then.
+  const refreshAuth = () => authCtx = runAuthHook().then((ctx) => {
+    socket.io.opts.query = ctx.query
+    return ctx
+  })
 
   // Defaults to window.location.host if no socket url is provided
   const socket: RealtimeSocket = io(socketUrl, {
     path: socketPath || '/socket.io',
     // Connected below, once the hook has supplied the handshake query.
     autoConnect: false,
-    // Re-invoked by socket.io-client on every (re)connection attempt, so a
-    // registered `nuxt-realtime:auth` hook can supply a fresh/refreshed token
-    // each time rather than one baked in at initial connect.
     auth: async (cb) => {
-      const ctx = firstRun ?? await runAuthHook()
-      firstRun = undefined
-      // Applied one attempt late: an expired token is refused once, then the retry succeeds.
-      socket.io.opts.query = ctx.query
+      const ctx = await authCtx
       const connectionSecret = typeof ctx.auth.connectionId === 'string' ? readConnectionSecret(ctx.auth.connectionId) : undefined
       cb(connectionSecret ? { ...ctx.auth, connectionSecret } : ctx.auth)
     },
   })
 
-  runAuthHook().then((ctx) => {
-    firstRun = ctx
-    socket.io.opts.query = ctx.query
-    socket.connect()
+  // Refresh as soon as a reconnect gets scheduled, so the next attempt carries a fresh token.
+  // ponytail: a hook slower than the reconnect delay (>= 500 ms by default) still lands one attempt late; a manual reconnect loop would fix that.
+  socket.io.on('close', refreshAuth)
+  socket.io.on('error', refreshAuth)
+
+  // After every plugin ran, so hooks registered by app plugins see the first connect too.
+  nuxtApp.hook('app:created', () => {
+    refreshAuth().then(() => socket.connect())
   })
 
   socket.on('connection:identity', ({ connectionId: id, secret }) => {

@@ -62,9 +62,13 @@ describe('plugin.client - auth passthrough', () => {
     await new Promise<void>(resolve => httpServer.close(() => resolve()))
   })
 
-  async function loadPlugin(): Promise<Socket> {
+  async function loadPlugin(beforeAppCreated?: () => void): Promise<Socket> {
     const { default: pluginFactory } = await import('./plugin.client')
+    const appCreated: Array<() => void> = []
     const nuxtApp = {
+      hook: (name: string, fn: () => void) => {
+        if (name === 'app:created') appCreated.push(fn)
+      },
       hooks: {
         callHook: vi.fn(async (name: string, ctx: unknown) => {
           if (name === 'nuxt-realtime:auth') {
@@ -76,6 +80,8 @@ describe('plugin.client - auth passthrough', () => {
       },
     }
     const result = (pluginFactory as unknown as (app: unknown) => { provide: { realtimeSocket: Socket } })(nuxtApp)
+    beforeAppCreated?.()
+    appCreated.forEach(fn => fn())
     return result.provide.realtimeSocket
   }
 
@@ -129,6 +135,32 @@ describe('plugin.client - auth passthrough', () => {
     expect(engineQuery).toMatchObject({ token: 'abc' })
     expect(capturedQuery).toMatchObject({ token: 'abc' })
 
+    socket.close()
+  })
+
+  it('runs the first auth after app plugins registered their hooks', async () => {
+    const socket = await loadPlugin(() => hookHandlers.push((ctx) => {
+      ctx.auth.token = 'late-plugin'
+    }))
+    await new Promise<void>(resolve => socket.on('connect', resolve))
+
+    expect(capturedAuth).toMatchObject({ token: 'late-plugin' })
+    socket.close()
+  })
+
+  it('refreshes the handshake query before a reconnect attempt', async () => {
+    let n = 0
+    hookHandlers.push((ctx) => {
+      ctx.query.token = `t${++n}`
+    })
+    const socket = await loadPlugin()
+    await new Promise<void>(resolve => socket.on('connect', resolve))
+    expect(capturedQuery).toMatchObject({ token: 't1' })
+
+    // A transport drop, not a server kick, so the client reconnects on its own.
+    for (const s of io.sockets.sockets.values()) s.conn.close()
+    await new Promise<void>(resolve => socket.once('connect', resolve))
+    expect(capturedQuery).toMatchObject({ token: 't2' })
     socket.close()
   })
 

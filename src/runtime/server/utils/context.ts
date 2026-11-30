@@ -103,9 +103,15 @@ export async function guard(
   if (kind === 'write' && !state.writtenKeys.has(key) && state.writtenKeys.size >= limits.maxKeysPerSocket) {
     return { allowed: false, reason: 'Too many keys written by this connection' }
   }
+  if (kind === 'subscribe' && !socket.rooms.has(`event:${key}`) && socket.rooms.size >= limits.maxKeysPerSocket) {
+    return { allowed: false, reason: 'Too many subscriptions on this connection' }
+  }
   await state.ready
   if (state.rejected()) return { allowed: false, reason: 'Connection rejected' }
-  return gateFor(socket, kind, key, data)
+  const verdict = await gateFor(socket, kind, key, data)
+  // The caller writes through the unmetered useRealtimeServer(), so count the key here.
+  if (verdict.allowed && kind === 'write') state.writtenKeys.add(key)
+  return verdict
 }
 
 // After hooks are notifications: never awaited by the caller, never able to fail it.

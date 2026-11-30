@@ -34,7 +34,7 @@ function createPresenceServer() {
       members.delete(connectionId)
       socket.leave(`presence:${room}`)
       if (existed) {
-        socket.to(`presence:${room}`).emit('presence:changed', { room, connectionId, info: null })
+        socket.to(`presence:${room}`).emit('presence:changed', { room, connectionId, info: null, left: true })
       }
       callback?.({ success: true })
     })
@@ -116,6 +116,19 @@ describe('useRealtimePresence', () => {
     await new Promise(resolve => setTimeout(resolve, 100))
 
     expect(Object.values(members.value)).toEqual(['Bob'])
+    other.close()
+  })
+
+  it('keeps a member that joined with null info (projected away under required auth)', async () => {
+    const { members } = useRealtimePresence('project-42')
+    await new Promise(resolve => setTimeout(resolve, 100))
+
+    const other = ioClient(`http://localhost:${serverPort}`)
+    await new Promise<void>(resolve => other.on('connect', () => resolve()))
+    await new Promise<void>(resolve => other.emit('presence:join', { room: 'project-42', info: null }, () => resolve()))
+    await new Promise(resolve => setTimeout(resolve, 100))
+
+    expect(Object.values(members.value)).toEqual([null])
     other.close()
   })
 

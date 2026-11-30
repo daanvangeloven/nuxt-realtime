@@ -38,7 +38,7 @@ export function useRealtimePresence<TInfo = unknown>(room: string, options: UseR
 
   const handleChanged = (data: PresenceChangedPayload) => {
     if (data.room !== room) return
-    if (data.info === null) {
+    if (data.left) {
       const { [data.connectionId]: _removed, ...rest } = members.value
       members.value = rest
     }

@@ -23,6 +23,8 @@ export interface ConnectionRegistry {
   markStale: (connectionId: string, socketId: string) => Promise<void>
   isGraceExpired: (record: ConnectionRecord, now?: number) => boolean
   remove: (connectionId: string) => Promise<void>
+  /** Runs `cleanup` then removes the record, if its grace expired. Holds the reclaim mutex throughout, so a reconnect cannot reclaim mid-cleanup and two sweeps cannot clean the same id. */
+  expire: (connectionId: string, holder: string, cleanup: () => Promise<void>) => Promise<void>
   /** All connectionIds currently in the registry (active or stale), for the grace-period sweep. */
   listIds: () => Promise<string[]>
 }
@@ -33,6 +35,7 @@ const RECLAIM_MUTEX_TTL_MS = 5000
 
 export function createConnectionRegistry(storage: Storage, options: { staleGraceMs: number }): ConnectionRegistry {
   const { staleGraceMs } = options
+  const isGraceExpired = (record: ConnectionRecord, now = Date.now()) => record.staleAt !== null && now - record.staleAt > staleGraceMs
 
   return {
     async register(connectionId, socketId, info = null, secret, instanceId) {
@@ -52,7 +55,7 @@ export function createConnectionRegistry(storage: Storage, options: { staleGrace
         const existing = await storage.getItem<ConnectionRecord>(PREFIX + connectionId)
         // A connectionId is client-supplied, so a live (non-stale) record belongs to a socket
         // that's still connected: refuse to hand its identity to a different socket.
-        if (!existing || existing.staleAt === null) return false
+        if (!existing || existing.staleAt === null || isGraceExpired(existing)) return false
         // The id alone is not a credential: it is broadcast to other clients as lock/presence owner.
         if (existing.secret !== undefined && !(typeof secret === 'string' && safeEqual(existing.secret, secret))) return false
         await storage.setItem<ConnectionRecord>(PREFIX + connectionId, { ...existing, socketId, staleAt: null, ...(instanceId && { instanceId }) })
@@ -73,12 +76,24 @@ export function createConnectionRegistry(storage: Storage, options: { staleGrace
       await storage.setItem<ConnectionRecord>(PREFIX + connectionId, { ...existing, staleAt: Date.now() })
     },
 
-    isGraceExpired(record, now = Date.now()) {
-      return record.staleAt !== null && now - record.staleAt > staleGraceMs
-    },
+    isGraceExpired,
 
     async remove(connectionId) {
       await storage.removeItem(PREFIX + connectionId)
+    },
+
+    async expire(connectionId, holder, cleanup) {
+      const mutexKey = RECLAIM_PREFIX + connectionId
+      if (!await claimOnce(storage, mutexKey, holder, RECLAIM_MUTEX_TTL_MS)) return
+      try {
+        const record = await storage.getItem<ConnectionRecord>(PREFIX + connectionId)
+        if (!record || !isGraceExpired(record)) return
+        await cleanup()
+        await storage.removeItem(PREFIX + connectionId)
+      }
+      finally {
+        await storage.removeItem(mutexKey)
+      }
     },
 
     async listIds() {

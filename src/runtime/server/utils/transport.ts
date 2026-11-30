@@ -104,7 +104,8 @@ export function createTransport({ checkOrigin, runAuthHook, authRequired, logger
         nodeEvent._handled = true
       },
       websocket: {
-        // Before the 101 (`open` is too late). Polling-to-WebSocket upgrades are re-verified too.
+        // Before the 101 (`open` is too late). Polling-to-WebSocket upgrades are re-verified too, but
+        // only as a credential check: socket.data.user stays the polling handshake's principal.
         async upgrade(request: unknown) {
           const req = (request as UpgradeRequest)._req
           const verdict = await verify(req, 'websocket').catch(() => ({ ok: false, status: 401, reason: 'Unauthorized' }) as AuthVerdict)

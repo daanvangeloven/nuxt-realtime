@@ -681,9 +681,9 @@ describe('socketio plugin hardening', () => {
   })
 
   describe('identification', () => {
-    function connectWith(id: string, auth: Record<string, unknown>) {
+    function connectWith(id: string, auth: Record<string, unknown>, data: Record<string, unknown> = {}) {
       const h: Record<string, Handler> = {}
-      const s = { ...socket, id, handshake: { auth }, data: {} as Record<string, unknown>, emit: vi.fn(), disconnect: vi.fn(), rooms: new Set([id]), on: vi.fn((e: string, fn: Handler) => {
+      const s = { ...socket, id, handshake: { auth }, data, emit: vi.fn(), disconnect: vi.fn(), rooms: new Set([id]), on: vi.fn((e: string, fn: Handler) => {
         h[e] = fn
       }) }
       connectionHandler(s)
@@ -723,9 +723,24 @@ describe('socketio plugin hardening', () => {
     it('exposes socket.data.user to identify', async () => {
       const seen = vi.fn()
       hooks['nuxt-realtime:identify'] = [(ctx: { user: unknown }) => seen(ctx.user)]
-      const h = connectWith('socket-4', { connectionId: 'conn-4' })
-      h.s.data.user = 'ignored-after-connect'
-      await vi.waitFor(() => expect(seen).toHaveBeenCalled())
+      connectWith('socket-4', { connectionId: 'conn-4' }, { user: { id: 'u1' } })
+      await vi.waitFor(() => expect(seen).toHaveBeenCalledWith({ id: 'u1' }))
+    })
+
+    it('runs identify without a connectionId, so reject() cannot be skipped', async () => {
+      const seen = vi.fn()
+      hooks['nuxt-realtime:identify'] = [(ctx: { connectionId: string, reject: () => void }) => {
+        seen(ctx.connectionId)
+        ctx.reject()
+      }]
+      const { s, h } = connectWith('socket-5', {})
+
+      const callback = vi.fn()
+      await h['storage:set']!({ key: 'sneaky', value: 1 }, callback)
+
+      expect(seen).toHaveBeenCalledWith('socket-5')
+      expect(s.disconnect).toHaveBeenCalledWith(true)
+      expect(callback).toHaveBeenCalledWith({ success: false, error: 'Connection rejected' })
     })
   })
 
