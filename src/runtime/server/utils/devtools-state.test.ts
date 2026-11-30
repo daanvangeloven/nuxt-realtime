@@ -1,4 +1,9 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { createStorage } from 'unstorage'
+import memoryDriver from 'unstorage/drivers/memory'
+import { claimLock } from './lock'
+import { joinPresence } from './presence'
+import { joinRoom } from './room-registry'
 import {
   getConnectionSummaries,
   getStorageSnapshot,
@@ -9,15 +14,9 @@ import {
   safeSerialize,
   type DevtoolsIoLike,
   type DevtoolsSocketLike,
-  type DevtoolsStorageLike,
 } from './devtools-state'
 
-function fakeStorage(data: Record<string, unknown>): DevtoolsStorageLike {
-  return {
-    getKeys: async (prefix = '') => Object.keys(data).filter(key => key.startsWith(prefix)),
-    getItem: async (key: string) => data[key] ?? null,
-  }
-}
+const memoryStorage = () => createStorage({ driver: memoryDriver() })
 
 function fakeSocket(overrides: Partial<DevtoolsSocketLike> & { id: string }): DevtoolsSocketLike {
   return {
@@ -77,10 +76,9 @@ describe('getConnectionSummaries', () => {
 
 describe('getStorageSnapshot', () => {
   it('filters out _lease: shadow keys', async () => {
-    const storage = {
-      getKeys: async () => ['counter', '_lease:counter'],
-      getItem: async (key: string) => (key === 'counter' ? 42 : { lastSeen: 123 }),
-    }
+    const storage = memoryStorage()
+    await storage.setItem('counter', 42)
+    await storage.setItem('_lease:counter', { lastSeen: 123 })
 
     const snapshot = await getStorageSnapshot(storage, fakeIo([]))
 
@@ -88,10 +86,8 @@ describe('getStorageSnapshot', () => {
   })
 
   it('reads the subscriber count from the matching key: room size', async () => {
-    const storage = {
-      getKeys: async () => ['counter'],
-      getItem: async () => 42,
-    }
+    const storage = memoryStorage()
+    await storage.setItem('counter', 42)
     const rooms = new Map([['key:counter', new Set(['socket-1', 'socket-2'])]])
 
     const [entry] = await getStorageSnapshot(storage, fakeIo([], rooms))
@@ -100,10 +96,8 @@ describe('getStorageSnapshot', () => {
   })
 
   it('defaults subscriber count to 0 when no room exists for the key', async () => {
-    const storage = {
-      getKeys: async () => ['orphan'],
-      getItem: async () => 'value',
-    }
+    const storage = memoryStorage()
+    await storage.setItem('orphan', 'value')
 
     const [entry] = await getStorageSnapshot(storage, fakeIo([]))
 
@@ -112,25 +106,24 @@ describe('getStorageSnapshot', () => {
 })
 
 describe('getLockSnapshot', () => {
+  afterEach(() => vi.useRealTimers())
+
   it('returns an empty list when no lock is held', async () => {
-    expect(await getLockSnapshot(fakeStorage({}))).toEqual([])
+    expect(await getLockSnapshot(memoryStorage())).toEqual([])
   })
 
-  it('assembles owner, info, and room from the separate lock keys', async () => {
-    const expiresAt = Date.now() + 60_000
-    const storage = fakeStorage({
-      '_lock:doc-1': { owner: 'alice', expiresAt },
-      '_lockinfo:doc-1': { name: 'Alice' },
-      '_lockroom:doc-1': 'project-42',
-    })
+  it('assembles owner, info, and room from a claimed lock', async () => {
+    const storage = memoryStorage()
+    await claimLock(storage, 'doc-1', 'alice', { name: 'Alice' }, { room: 'project-42', ttl: 60_000 })
 
     expect(await getLockSnapshot(storage)).toEqual([
-      { key: 'doc-1', owner: 'alice', ownerInfo: { name: 'Alice' }, room: 'project-42', expiresAt },
+      { key: 'doc-1', owner: 'alice', ownerInfo: { name: 'Alice' }, room: 'project-42', expiresAt: expect.any(Number) },
     ])
   })
 
   it('reports room as null and expiresAt as undefined when neither was set', async () => {
-    const storage = fakeStorage({ '_lock:doc-1': { owner: 'alice' } })
+    const storage = memoryStorage()
+    await claimLock(storage, 'doc-1', 'alice')
 
     expect(await getLockSnapshot(storage)).toEqual([
       { key: 'doc-1', owner: 'alice', ownerInfo: null, room: null, expiresAt: undefined },
@@ -138,55 +131,68 @@ describe('getLockSnapshot', () => {
   })
 
   it('skips a lock whose ttl has lazily lapsed', async () => {
-    const storage = fakeStorage({ '_lock:doc-1': { owner: 'alice', expiresAt: Date.now() - 1000 } })
+    vi.useFakeTimers()
+    const storage = memoryStorage()
+    await claimLock(storage, 'doc-1', 'alice', undefined, { ttl: 1000 })
+    vi.advanceTimersByTime(2000)
 
     expect(await getLockSnapshot(storage)).toEqual([])
+  })
+
+  it('returns keys, owners and rooms with special characters as the client sent them', async () => {
+    const storage = memoryStorage()
+    await claimLock(storage, 'doc?x/y:z', 'alice', 'info', { room: 'r/1:2' })
+    await claimLock(storage, 'doc', 'bob')
+
+    const entries = await getLockSnapshot(storage)
+    expect(entries.find(e => e.key === 'doc?x/y:z')).toMatchObject({ owner: 'alice', ownerInfo: 'info', room: 'r/1:2' })
+    expect(entries.find(e => e.key === 'doc')).toMatchObject({ owner: 'bob', ownerInfo: null, room: null })
   })
 })
 
 describe('getPresenceOverview', () => {
   it('returns an empty list for a connectionId with no presence', async () => {
-    expect(await getPresenceOverview(fakeStorage({}), ['conn-1'])).toEqual([])
+    expect(await getPresenceOverview(memoryStorage(), ['conn-1'])).toEqual([])
   })
 
-  it('resolves room and info via the reverse index, without parsing the combined key', async () => {
-    const storage = fakeStorage({
-      '_connrooms:conn-1:document:123': true,
-      '_presence:document%3A123:conn-1': { name: 'Alice' },
-    })
+  it('resolves room and info for rooms containing colons, slashes and question marks', async () => {
+    const storage = memoryStorage()
+    await joinPresence(storage, 'document:123', 'conn-1', { name: 'Alice' })
+    await joinPresence(storage, 'a/b?c', 'conn-1', 'x')
 
-    expect(await getPresenceOverview(storage, ['conn-1'])).toEqual([
+    const entries = await getPresenceOverview(storage, ['conn-1'])
+    expect(entries).toHaveLength(2)
+    expect(entries).toEqual(expect.arrayContaining([
       { room: 'document:123', connectionId: 'conn-1', info: { name: 'Alice' } },
-    ])
+      { room: 'a/b?c', connectionId: 'conn-1', info: 'x' },
+    ]))
   })
 
   it('collects entries across multiple connectionIds', async () => {
-    const storage = fakeStorage({
-      '_connrooms:conn-1:room-a': true,
-      '_presence:room-a:conn-1': 'Alice',
-      '_connrooms:conn-2:room-b': true,
-      '_presence:room-b:conn-2': 'Bob',
-    })
+    const storage = memoryStorage()
+    await joinPresence(storage, 'room-a', 'conn-1', 'Alice')
+    await joinPresence(storage, 'room-b', 'conn-2?x', 'Bob')
 
-    const entries = await getPresenceOverview(storage, ['conn-1', 'conn-2'])
-    expect(entries).toEqual([
+    expect(await getPresenceOverview(storage, ['conn-1', 'conn-2?x'])).toEqual([
       { room: 'room-a', connectionId: 'conn-1', info: 'Alice' },
-      { room: 'room-b', connectionId: 'conn-2', info: 'Bob' },
+      { room: 'room-b', connectionId: 'conn-2?x', info: 'Bob' },
     ])
   })
 })
 
 describe('getRoomMembershipSnapshot', () => {
   it('returns an empty list for a connectionId in no rooms', async () => {
-    expect(await getRoomMembershipSnapshot(fakeStorage({}), ['conn-1'])).toEqual([])
+    expect(await getRoomMembershipSnapshot(memoryStorage(), ['conn-1'])).toEqual([])
   })
 
-  it('resolves roomId via the reverse index, without parsing the combined key', async () => {
-    const storage = fakeStorage({ '_memberrooms:conn-1:document:123': true })
+  it('resolves roomIds containing special characters', async () => {
+    const storage = memoryStorage()
+    await joinRoom(storage, 'document:123', 'conn-1')
+    await joinRoom(storage, 'a/b?c', 'conn-1')
 
-    expect(await getRoomMembershipSnapshot(storage, ['conn-1'])).toEqual([
-      { roomId: 'document:123', connectionId: 'conn-1' },
-    ])
+    const entries = await getRoomMembershipSnapshot(storage, ['conn-1'])
+    expect(entries.map(e => e.roomId).sort()).toEqual(['a/b?c', 'document:123'])
+    expect(entries.every(e => e.connectionId === 'conn-1')).toBe(true)
   })
 })
 

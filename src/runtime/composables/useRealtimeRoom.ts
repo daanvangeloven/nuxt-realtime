@@ -1,4 +1,4 @@
-import { ref, onUnmounted, readonly, type Ref } from 'vue'
+import { ref, onScopeDispose, readonly, type Ref } from 'vue'
 import { useNuxtApp } from '#app'
 import { useRealtimeLock, type UseRealtimeLockOptions, type UseRealtimeLockReturn } from './useRealtimeLock'
 import { useRealtimeLockRoom, type UseRealtimeLockRoomReturn } from './useRealtimeLockRoom'
@@ -27,7 +27,7 @@ export interface UseRealtimeRoomReturn {
   /** Presence scoped to this room, same as `useRealtimePresence(roomId, options)`. */
   presence: <TInfo = unknown>(options?: UseRealtimePresenceOptions<TInfo>) => UseRealtimePresenceReturn<TInfo>
 
-  /** A lock scoped to this room, same as `useRealtimeLock(key, { ...options, room: roomId })`. */
+  /** A lock tagged with this room, same as `useRealtimeLock(key, { ...options, room: roomId })`. Locks are keyed by `key` alone: the same key in two rooms is one lock; the room only groups them for `locks()`. */
   lock: <TOwnerInfo = string>(key: string, options?: Omit<UseRealtimeLockOptions<TOwnerInfo>, 'room'>) => UseRealtimeLockReturn<TOwnerInfo>
 
   /**
@@ -60,6 +60,8 @@ export interface UseRealtimeRoomReturn {
  * unchanged without ever calling this; they pass through the same server-side membership/auth
  * path implicitly. `useRealtimeRoom` is a convenience layer on top, not a requirement.
  */
+const ACK_TIMEOUT = 5000
+
 export function useRealtimeRoom(roomId: string): UseRealtimeRoomReturn {
   const socket = import.meta.client ? useNuxtApp().$realtimeSocket : null
   const joined = ref(false)
@@ -67,9 +69,10 @@ export function useRealtimeRoom(roomId: string): UseRealtimeRoomReturn {
   const join = (): Promise<boolean> => {
     if (!socket) return Promise.resolve(false)
     return new Promise((resolve) => {
-      socket!.emit('room:join', roomId, (response: RoomAckResponse) => {
-        joined.value = response.success
-        resolve(response.success)
+      socket!.timeout(ACK_TIMEOUT).emit('room:join', roomId, (err: Error | null, response?: RoomAckResponse) => {
+        if (err) return resolve(false)
+        joined.value = response?.success === true
+        resolve(joined.value)
       })
     })
   }
@@ -77,8 +80,8 @@ export function useRealtimeRoom(roomId: string): UseRealtimeRoomReturn {
   const leave = (): Promise<void> => {
     if (!socket) return Promise.resolve()
     return new Promise((resolve) => {
-      socket!.emit('room:leave', roomId, () => {
-        joined.value = false
+      socket!.timeout(ACK_TIMEOUT).emit('room:leave', roomId, (err: Error | null) => {
+        if (!err) joined.value = false
         resolve()
       })
     })
@@ -95,7 +98,7 @@ export function useRealtimeRoom(roomId: string): UseRealtimeRoomReturn {
     socket.on('disconnect', handleDisconnect)
   }
 
-  onUnmounted(() => {
+  onScopeDispose(() => {
     if (!socket) return
     socket.off('connect', join)
     socket.off('disconnect', handleDisconnect)

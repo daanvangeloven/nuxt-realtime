@@ -63,14 +63,27 @@ describe('useRealtimeLogger', () => {
     expect(logger.options.defaults?.tag).toBe('nuxt-realtime')
   })
 
-  // --- Return value ---
+  // --- Memoisation ---
 
-  it('returns a consola instance', () => {
-    mockLevel('warn')
-    const logger = useRealtimeLogger()
-    expect(typeof logger.info).toBe('function')
-    expect(typeof logger.warn).toBe('function')
-    expect(typeof logger.error).toBe('function')
-    expect(typeof logger.debug).toBe('function')
+  it('creates the logger once and reuses it, reading the config only on first use', () => {
+    mockLevel('info')
+
+    const first = useRealtimeLogger()
+    const second = useRealtimeLogger()
+
+    expect(second).toBe(first)
+    expect(useRuntimeConfig).toHaveBeenCalledTimes(1)
+  })
+
+  it('builds a fresh logger from the current config after a reset', () => {
+    mockLevel('debug')
+    const first = useRealtimeLogger()
+    _resetLogger()
+    mockLevel('error')
+
+    const second = useRealtimeLogger()
+
+    expect(second).not.toBe(first)
+    expect(second.level).toBe(LogLevels.error)
   })
 })

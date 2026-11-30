@@ -1,4 +1,4 @@
-import { ref, onUnmounted, readonly, type Ref } from 'vue'
+import { ref, onScopeDispose, readonly, type Ref } from 'vue'
 import { useNuxtApp } from '#app'
 import type { LockChangedPayload, LockClaimResponse, LockForceReleaseResponse, LockReleaseResponse } from '../types'
 import { useRealtimeLogger } from './useRealtimeLogger'
@@ -101,6 +101,8 @@ export function useRealtimeLock<TOwnerInfo = string>(key: string, options: UseRe
     socket.on('connect', subscribe)
   }
 
+  let disposed = false
+
   const claim = (): Promise<boolean> => {
     if (!socket) return Promise.resolve(false)
     return new Promise((resolve) => {
@@ -109,6 +111,12 @@ export function useRealtimeLock<TOwnerInfo = string>(key: string, options: UseRe
         .emit('lock:claim', { key, ownerInfo: options.ownerInfo, room: options.room, ttl: options.ttl }, (err: Error, response: LockClaimResponse) => {
           if (err || !response?.success) {
             logger?.error('Failed to claim lock:', err || response?.error)
+            resolve(false)
+            return
+          }
+          if (disposed) {
+            // Disposed while the claim was in flight: nobody is left to release it.
+            if (response.owned) socket.emit('lock:release', { key, changed: false }, () => {})
             resolve(false)
             return
           }
@@ -158,7 +166,8 @@ export function useRealtimeLock<TOwnerInfo = string>(key: string, options: UseRe
     })
   }
 
-  onUnmounted(() => {
+  onScopeDispose(() => {
+    disposed = true
     if (!socket) return
     socket.off('lock:changed', handleLockChanged)
     socket.off('connect', subscribe)

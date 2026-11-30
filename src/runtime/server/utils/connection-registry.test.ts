@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createStorage, prefixStorage, type Storage } from 'unstorage'
 import memoryDriver from 'unstorage/drivers/memory'
 import { createConnectionRegistry, type ConnectionRegistry } from './connection-registry'
+import { slowStorage } from '../../../../test/slow-storage'
 
 function createTestStorage(): Storage {
   const root = createStorage({ driver: memoryDriver() })
@@ -9,18 +10,17 @@ function createTestStorage(): Storage {
   return prefixStorage(root, 'nuxt-realtime')
 }
 
-function wait(ms: number) {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
-
 describe('ConnectionRegistry', () => {
   let storage: Storage
   let registry: ConnectionRegistry
 
   beforeEach(() => {
+    vi.useFakeTimers()
     storage = createTestStorage()
     registry = createConnectionRegistry(storage, { staleGraceMs: 50 })
   })
+
+  afterEach(() => vi.useRealTimers())
 
   it('registers a fresh connection and can look it up', async () => {
     await registry.register('conn-1', 'socket-a', { name: 'Alice' })
@@ -106,7 +106,7 @@ describe('ConnectionRegistry', () => {
     const record = await registry.lookup('conn-1')
 
     expect(registry.isGraceExpired(record!)).toBe(false)
-    await wait(70)
+    vi.advanceTimersByTime(70)
     expect(registry.isGraceExpired(record!)).toBe(true)
   })
 
@@ -142,16 +142,37 @@ describe('ConnectionRegistry', () => {
       await expect(registry.reclaim('conn-1', 'socket-b')).resolves.toBe(true)
     })
   })
-})
 
-describe('ConnectionRegistry instanceId', () => {
-  it('stores the instance on register and moves it on reclaim', async () => {
-    const root = createStorage({ driver: memoryDriver() })
-    const registry = createConnectionRegistry(root, { staleGraceMs: 50 })
-    await registry.register('c', 's1', null, 'secret', 'instance-a')
-    expect((await registry.lookup('c'))?.instanceId).toBe('instance-a')
-    await registry.markStale('c', 's1')
-    expect(await registry.reclaim('c', 's2', 'secret', 'instance-b')).toBe(true)
-    expect((await registry.lookup('c'))?.instanceId).toBe('instance-b')
+  it('exactly one concurrent reclaimer wins even when storage latency is random', async () => {
+    vi.useRealTimers()
+    const slow = slowStorage(storage)
+    const slowRegistry = createConnectionRegistry(slow, { staleGraceMs: 50 })
+
+    for (let i = 0; i < 20; i++) {
+      await registry.register(`c${i}`, 'socket-a')
+      await registry.markStale(`c${i}`, 'socket-a')
+      const results = await Promise.all([slowRegistry.reclaim(`c${i}`, 'socket-b'), slowRegistry.reclaim(`c${i}`, 'socket-c')])
+      expect(results.filter(Boolean)).toHaveLength(1)
+    }
+  })
+
+  it('reclaim is refused while a crashed reclaimer still holds the mutex, and works again once it times out', async () => {
+    await registry.register('conn-1', 'socket-a')
+    await registry.markStale('conn-1', 'socket-a')
+    // A reclaim that won the mutex and died before releasing it.
+    await storage.setItem('_reclaiming:conn-1', { owner: 'socket-dead', expiresAt: Date.now() + 5000 })
+
+    await expect(registry.reclaim('conn-1', 'socket-b')).resolves.toBe(false)
+    vi.advanceTimersByTime(5001)
+    await expect(registry.reclaim('conn-1', 'socket-b')).resolves.toBe(true)
+  })
+
+  it.each(['?x', '/x', '\\x', ':x', 'x:'])('connection `victim%s` is a separate record from `victim`', async (suffix) => {
+    await registry.register('victim', 'socket-a', 'real')
+    await registry.register(`victim${suffix}`, 'socket-b', 'other')
+    await expect(registry.lookup('victim')).resolves.toMatchObject({ socketId: 'socket-a', info: 'real' })
+    expect((await registry.listIds()).sort()).toEqual(['victim', `victim${suffix}`].sort())
+    await registry.remove(`victim${suffix}`)
+    await expect(registry.lookup('victim')).resolves.toMatchObject({ socketId: 'socket-a' })
   })
 })

@@ -1,96 +1,126 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { Server } from 'socket.io'
-import { io as ioClient, type Socket as ClientSocket } from 'socket.io-client'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { effectScope, type EffectScope } from 'vue'
+import type { Socket } from 'socket.io-client'
+import { flush, type Booted } from '../../../test/plugin-harness'
+import { realtimeEnv, reconnect } from '../../../test/composable-utils'
 import { useRealtimeLockRoom } from './useRealtimeLockRoom'
-import type { LockRoomSnapshot } from '../types'
+import { useRealtimeLock } from './useRealtimeLock'
 
-let clientSocket: ClientSocket
+let clientSocket: Socket
 vi.mock('#app', () => ({
   useNuxtApp: () => ({
     $realtimeSocket: clientSocket,
+    $realtimeConnectionId: { value: undefined },
+  }),
+  useRuntimeConfig: () => ({
+    public: { nuxtRealtime: { logging: { level: 'silent' } } },
   }),
 }))
 
-// Minimal server-side reimplementation of lock:subscribeRoom/lock:changed for a fixed room.
-function createRoomServer(initialSnapshot: LockRoomSnapshot) {
-  const httpServer = createServer()
-  const io = new Server(httpServer)
-
-  io.on('connection', (socket) => {
-    socket.on('lock:subscribeRoom', (room: string, callback: (s: LockRoomSnapshot) => void) => {
-      socket.join(`lockroom:${room}`)
-      callback(initialSnapshot)
-    })
-    socket.on('lock:unsubscribeRoom', (room: string) => {
-      socket.leave(`lockroom:${room}`)
-    })
-  })
-
-  return { io, httpServer }
-}
-
 describe('useRealtimeLockRoom', () => {
-  let io: Server
-  let httpServer: ReturnType<typeof createServer>
-  let serverPort: number
+  const env = realtimeEnv()
+  let b: Booted
+  let scope: EffectScope
 
-  beforeEach(async () => {
-    ;({ io, httpServer } = createRoomServer({ 'doc-1': { owner: 'conn-1', ownerInfo: null } }))
-    await new Promise<void>((resolve) => {
-      httpServer.listen(0, () => {
-        serverPort = (httpServer.address() as AddressInfo).port
-        resolve()
-      })
-    })
-    clientSocket = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => clientSocket.on('connect', () => resolve()))
+  const setup = async (opts: Parameters<typeof env.boot>[0] = {}) => {
+    b = await env.boot(opts)
+    clientSocket = await env.client()
+  }
+  const mount = <T>(fn: () => T) => scope.run(fn)!
+
+  beforeEach(() => {
+    scope = effectScope()
   })
 
   afterEach(async () => {
-    clientSocket.close()
-    io.close()
-    await new Promise<void>(resolve => httpServer.close(() => resolve()))
+    scope.stop()
+    await env.close()
   })
 
   it('fetches the initial snapshot on subscribe', async () => {
-    const { locks } = useRealtimeLockRoom('project-42')
-    await new Promise(resolve => setTimeout(resolve, 50))
+    await setup()
+    const other = await b.connect({ connectionId: 'conn-1' })
+    await other.emitWithAck('lock:claim', { key: 'doc-1', room: 'project-42', ownerInfo: 'Alice' })
 
-    expect(locks.value).toEqual({ 'doc-1': { owner: 'conn-1', ownerInfo: null } })
+    const { locks } = mount(() => useRealtimeLockRoom('project-42'))
+
+    await vi.waitFor(() => expect(locks.value).toEqual({ 'doc-1': { owner: 'conn-1', ownerInfo: 'Alice' } }))
   })
 
   it('applies a live claim diff for the subscribed room', async () => {
-    const { locks } = useRealtimeLockRoom('project-42')
-    await new Promise(resolve => setTimeout(resolve, 50))
+    await setup()
+    const other = await b.connect({ connectionId: 'conn-2' })
+    const { locks } = mount(() => useRealtimeLockRoom('project-42'))
+    await flush(clientSocket)
 
-    io.to('lockroom:project-42').emit('lock:changed', { key: 'doc-2', owner: 'conn-2', ownerInfo: 'Bob', room: 'project-42' })
-    await new Promise(resolve => setTimeout(resolve, 50))
+    await other.emitWithAck('lock:claim', { key: 'doc-2', room: 'project-42', ownerInfo: 'Bob' })
 
-    expect(locks.value).toEqual({
-      'doc-1': { owner: 'conn-1', ownerInfo: null },
-      'doc-2': { owner: 'conn-2', ownerInfo: 'Bob' },
-    })
+    await vi.waitFor(() => expect(locks.value).toEqual({ 'doc-2': { owner: 'conn-2', ownerInfo: 'Bob' } }))
   })
 
   it('removes a key from the snapshot on a release diff', async () => {
-    const { locks } = useRealtimeLockRoom('project-42')
-    await new Promise(resolve => setTimeout(resolve, 50))
+    await setup()
+    const other = await b.connect({ connectionId: 'conn-1' })
+    await other.emitWithAck('lock:claim', { key: 'doc-1', room: 'project-42' })
+    const { locks } = mount(() => useRealtimeLockRoom('project-42'))
+    await vi.waitFor(() => expect(Object.keys(locks.value)).toEqual(['doc-1']))
 
-    io.to('lockroom:project-42').emit('lock:changed', { key: 'doc-1', owner: null, room: 'project-42' })
-    await new Promise(resolve => setTimeout(resolve, 50))
+    await other.emitWithAck('lock:release', { key: 'doc-1' })
+
+    await vi.waitFor(() => expect(locks.value).toEqual({}))
+  })
+
+  it('ignores a lock:changed that reaches the socket for a lock tagged with a different room', async () => {
+    await setup()
+    const other = await b.connect({ connectionId: 'conn-9' })
+    // The socket also watches this one key, so it does receive that lock's change, with room 'other-room'.
+    const watched = mount(() => useRealtimeLock('doc-9'))
+    const { locks } = mount(() => useRealtimeLockRoom('project-42'))
+    await flush(clientSocket)
+
+    await other.emitWithAck('lock:claim', { key: 'doc-9', room: 'other-room' })
+
+    await vi.waitFor(() => expect(watched.locked.value).toBe(true))
+    expect(locks.value).toEqual({})
+  })
+
+  it('stays empty when the server denies joining the room', async () => {
+    await setup({ hooks: { 'nuxt-realtime:canJoinRoom': [(ctx: { roomId: string, deny: () => void }) => {
+      if (ctx.roomId === 'secret') ctx.deny()
+    }] } })
+    const other = await b.connect({ connectionId: 'conn-1' })
+    await other.emitWithAck('lock:claim', { key: 'doc-1', room: 'allowed' })
+    const { locks } = mount(() => useRealtimeLockRoom('secret'))
+    await flush(clientSocket)
+    await other.emitWithAck('lock:claim', { key: 'doc-2', room: 'secret' })
+    await flush(clientSocket)
 
     expect(locks.value).toEqual({})
   })
 
-  it('ignores lock:changed events for a different room', async () => {
-    const { locks } = useRealtimeLockRoom('project-42')
-    await new Promise(resolve => setTimeout(resolve, 50))
+  it('resubscribes after a reconnect and keeps following the room', async () => {
+    await setup()
+    const other = await b.connect({ connectionId: 'conn-1' })
+    const { locks } = mount(() => useRealtimeLockRoom('project-42'))
+    await flush(clientSocket)
 
-    io.to('lockroom:other-room').emit('lock:changed', { key: 'doc-9', owner: 'conn-9', room: 'other-room' })
-    await new Promise(resolve => setTimeout(resolve, 50))
+    await reconnect(clientSocket)
+    await other.emitWithAck('lock:claim', { key: 'doc-1', room: 'project-42' })
 
-    expect(locks.value).toEqual({ 'doc-1': { owner: 'conn-1', ownerInfo: null } })
+    await vi.waitFor(() => expect(Object.keys(locks.value)).toEqual(['doc-1']))
+  })
+
+  it('stops following the room after the scope is disposed', async () => {
+    await setup()
+    const other = await b.connect({ connectionId: 'conn-1' })
+    const { locks } = mount(() => useRealtimeLockRoom('project-42'))
+    await flush(clientSocket)
+
+    scope.stop()
+    await flush(clientSocket)
+    await other.emitWithAck('lock:claim', { key: 'doc-1', room: 'project-42' })
+    await flush(clientSocket)
+
+    expect(locks.value).toEqual({})
   })
 })

@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { createStorage, prefixStorage, type Storage } from 'unstorage'
 import memoryDriver from 'unstorage/drivers/memory'
-import { joinRoom, leaveRoom, getRoomsForConnection } from './room-registry'
+import { joinRoom, leaveRoom, getRoomsForConnection, isRoomMember } from './room-registry'
+import { slowStorage } from '../../../../test/slow-storage'
 
 function createTestStorage(): Storage {
   const root = createStorage({ driver: memoryDriver() })
@@ -120,6 +121,33 @@ describe('room-registry', () => {
       await joinRoom(storage, 'room-b', 'conn-1')
       const rooms = await getRoomsForConnection(storage, 'conn-1')
       expect(rooms.sort()).toEqual(['room-a', 'room-b'])
+    })
+  })
+
+  it('exactly one concurrent joiner is firstMember even when storage latency is random', async () => {
+    const slow = slowStorage(storage)
+
+    for (let i = 0; i < 20; i++) {
+      const results = await Promise.all([joinRoom(slow, `room-${i}`, 'conn-1'), joinRoom(slow, `room-${i}`, 'conn-2')])
+      expect(results.filter(r => r.firstMember)).toHaveLength(1)
+    }
+  })
+
+  describe('ids that normalizeKey would alter', () => {
+    it.each(['?x', '/x', '\\x', ':x', 'x:'])('room `a%s` and connection `c%s` do not collide with `a` / `c`', async (suffix) => {
+      await joinRoom(storage, 'a', 'c')
+      await expect(joinRoom(storage, `a${suffix}`, `c${suffix}`)).resolves.toEqual({ alreadyMember: false, firstMember: true })
+      await expect(joinRoom(storage, 'a', `c${suffix}`)).resolves.toEqual({ alreadyMember: false, firstMember: false })
+
+      expect((await getRoomsForConnection(storage, `c${suffix}`)).sort()).toEqual(['a', `a${suffix}`].sort())
+      expect(await isRoomMember(storage, `a${suffix}`, 'c')).toBe(false)
+
+      await leaveRoom(storage, `a${suffix}`, `c${suffix}`)
+      await leaveRoom(storage, 'a', `c${suffix}`)
+      expect(await getRoomsForConnection(storage, `c${suffix}`)).toEqual([])
+      expect(await isRoomMember(storage, 'a', 'c')).toBe(true)
+      // The room with the slash/colon never leaves ghost membership behind.
+      expect(await storage.getKeys('_roommember')).toEqual(['_roommember:a:c'])
     })
   })
 })

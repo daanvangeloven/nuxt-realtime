@@ -1,4 +1,4 @@
-import { ref, computed, onUnmounted, readonly, type Ref, type WritableComputedRef } from 'vue'
+import { ref, computed, onScopeDispose, readonly, type Ref, type WritableComputedRef } from 'vue'
 import { useNuxtApp } from '#app'
 import type { StorageSetResponse, StorageUpdatePayload } from '../types'
 import { useRealtimeLogger } from './useRealtimeLogger'
@@ -81,6 +81,7 @@ export function useRealtimeState<T>(key: string, defaultValue?: T, options?: use
   } = options ?? {}
 
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
+  let disposed = false
 
   // Last value confirmed by the server, used as the rollback target on a failed sync
   let lastSyncedValue: T = defaultValue as T
@@ -108,6 +109,9 @@ export function useRealtimeState<T>(key: string, defaultValue?: T, options?: use
           }
           else {
             lastSyncedValue = newValue
+            // The server doesn't echo a write back to its sender, so this is where a
+            // non-optimistic value first becomes visible.
+            if (!optimisticUpdates && syncStrategy !== 'manual') _value.value = newValue
             pendingSync.active = false
             if (syncStrategy === 'manual') {
               isDirty.value = false
@@ -194,6 +198,8 @@ export function useRealtimeState<T>(key: string, defaultValue?: T, options?: use
             lastSyncedValue = serverValue as T
           }
           loading.value = false
+          // Disposed before this answered: subscribing now would leak past the cleanup.
+          if (disposed) return
 
           socket.emit('storage:subscribe', key)
           socket.on('storage:updated', handleUpdate)
@@ -222,7 +228,8 @@ export function useRealtimeState<T>(key: string, defaultValue?: T, options?: use
   }
 
   // Cleanup
-  onUnmounted(() => {
+  onScopeDispose(() => {
+    disposed = true
     if (!socket) return
     if (debounceTimer !== null) {
       clearTimeout(debounceTimer)

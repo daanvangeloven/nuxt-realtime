@@ -10,6 +10,7 @@ import { EVENT_CHANNEL, emitLockChanged, emitToRooms, gateFor, publishEvent, rel
 import { claimLock, getLockOwner, getLockOwnerInfo, getLockRoom, getLocksOwnedBy, getRoomKeys, releaseLock, touchLease } from '../utils/lock'
 import { removeInstanceHeartbeat, sweepConnections, writeInstanceHeartbeat, type LiveConnection } from '../utils/sweep'
 import type { PubSubDriver } from '../utils/pubsub'
+import { encodeSegment } from '../utils/keys'
 import { createConnectionRegistry } from '../utils/connection-registry'
 import { DEFAULT_LIMITS, isOriginAllowed, isReservedKey as isReservedKeyWithin, isValidKey as isValidKeyWithin, isWithinSize, normalizeStorageKey, type RealtimeLimits } from '../utils/guards'
 import { getPresenceSnapshot, joinPresence, leavePresence } from '../utils/presence'
@@ -123,14 +124,18 @@ export default defineNitroPlugin(async (nitroApp) => {
   setRealtimeContext({ io, hooks: nitroApp.hooks as never, limits, authRequired, pubsub, storage, internal, logger, instanceId })
 
   // Cross-server sync: watch for writes from other server instances and broadcast
-  // to locally subscribed Socket.IO clients. Drivers that don't support native
-  // watch (e.g. memory) still work updates are just local to each instance.
+  // to locally subscribed Socket.IO clients. Only drivers with a native watch are
+  // watched: for the rest (memory, stock redis) unstorage fires watchers on local
+  // writes, which writeState() already broadcast, so subscribers got every update
+  // twice and the writer got its own write echoed back.
   //
   // NOTE: prefixStorage() does not wrap `watch`, so storage.watch() delegates to
   // the root storage and keys arrive with the full "nuxt-realtime:" prefix.
   // Strip it before using the key with the namespaced `storage` or room names.
   const STORAGE_PREFIX = 'nuxt-realtime:'
-  const unwatch = await storage.watch(async (event, key) => {
+  const nativeWatch = Boolean((useStorage() as unknown as { getMount: (key: string) => { driver: { watch?: unknown } } })
+    .getMount(STORAGE_PREFIX).driver.watch)
+  const unwatch = nativeWatch && await storage.watch(async (event, key) => {
     try {
       if (event !== 'update' && event !== 'remove') return
       if (!key.startsWith(STORAGE_PREFIX)) return
@@ -497,7 +502,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         const storageRooms = [...socket.rooms].filter(r => r.startsWith('key:'))
         await Promise.all([
           ...storageRooms.map(room => touchLease(internal, room.slice('key:'.length))),
-          ...(await getLocksOwnedBy(internal, identity)).map(key => touchLease(internal, `_lock:${key}`)),
+          ...(await getLocksOwnedBy(internal, identity)).map(key => touchLease(internal, `_lock:${encodeSegment(key)}`)),
         ])
       }
       catch (error) {
@@ -697,7 +702,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         presenceRooms.delete(room)
         socket.leave(`presence:${room}`)
         if (existed) {
-          await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId: identity, info: null }, socket)
+          await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId: identity, info: null, left: true }, socket)
           record('presence:leave', socket.id, room)
         }
         if (callback) callback({ success: true })
@@ -795,7 +800,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         await Promise.all([...presenceRooms].map(async (room) => {
           const existed = await leavePresence(internal, room, socket.id)
           if (existed) {
-            await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId: socket.id, info: null }, socket)
+            await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId: socket.id, info: null, left: true }, socket)
           }
         }))
         await Promise.all([...joinedRooms].map(async (roomId) => {
@@ -894,7 +899,7 @@ export default defineNitroPlugin(async (nitroApp) => {
           // A lock lease needs releaseLock() + broadcast, not a raw delete, or the
           // reverse indexes (_lockowner:, _lockroom:, ...) orphan and the lock never frees.
           if (dataKey.startsWith('_lock:')) {
-            const key = dataKey.slice('_lock:'.length)
+            const key = decodeURIComponent(dataKey.slice('_lock:'.length))
             const owner = await getLockOwner(internal, key)
             if (owner) {
               const room = await getLockRoom(internal, key)

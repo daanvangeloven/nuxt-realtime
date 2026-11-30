@@ -185,14 +185,15 @@ export async function getLockSnapshot(storage: DevtoolsStorageLike): Promise<Loc
   const keys = await storage.getKeys(prefix)
 
   const entries = await Promise.all(keys.map(async (fullKey): Promise<LockSnapshotEntry | null> => {
-    const key = fullKey.slice(prefix.length)
+    const encoded = fullKey.slice(prefix.length)
+    const key = decodeURIComponent(encoded)
     const record = await storage.getItem(fullKey) as { owner: string, expiresAt?: number } | null
     if (!record || (record.expiresAt !== undefined && Date.now() > record.expiresAt)) {
       return null
     }
     const [ownerInfo, room] = await Promise.all([
-      storage.getItem(`_lockinfo:${key}`),
-      storage.getItem(`_lockroom:${key}`) as Promise<string | null>,
+      storage.getItem(`_lockinfo:${encoded}`),
+      storage.getItem(`_lockroom:${encoded}`) as Promise<string | null>,
     ])
 
     return {
@@ -223,8 +224,9 @@ export async function getPresenceOverview(storage: DevtoolsStorageLike, connecti
     const prefix = `_connrooms:${encodeSegment(connectionId)}:`
     const roomKeys = await storage.getKeys(prefix)
     for (const roomKey of roomKeys) {
-      const room = roomKey.slice(prefix.length)
-      const info = await storage.getItem(`_presence:${encodeSegment(room)}:${connectionId}`)
+      const encodedRoom = roomKey.slice(prefix.length)
+      const room = decodeURIComponent(encodedRoom)
+      const info = await storage.getItem(`_presence:${encodedRoom}:${encodeSegment(connectionId)}`)
       entries.push({ room, connectionId, info: safeSerialize(info) })
     }
   }
@@ -244,7 +246,7 @@ export async function getRoomMembershipSnapshot(storage: DevtoolsStorageLike, co
     const prefix = `_memberrooms:${encodeSegment(connectionId)}:`
     const roomKeys = await storage.getKeys(prefix)
     for (const roomKey of roomKeys) {
-      entries.push({ roomId: roomKey.slice(prefix.length), connectionId })
+      entries.push({ roomId: decodeURIComponent(roomKey.slice(prefix.length)), connectionId })
     }
   }
 

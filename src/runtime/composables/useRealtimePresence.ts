@@ -1,4 +1,4 @@
-import { ref, onUnmounted, readonly, type Ref } from 'vue'
+import { ref, onScopeDispose, readonly, type Ref } from 'vue'
 import { useNuxtApp } from '#app'
 import type { PresenceChangedPayload, PresenceSnapshot } from '../types'
 
@@ -32,13 +32,15 @@ export interface UseRealtimePresenceReturn<TInfo> {
  * Bulk "who's currently in room X" presence, independent of whether anyone holds a lock,
  * reuses the same opaque room string `useRealtimeLock`'s `room` option tags with.
  */
+const ACK_TIMEOUT = 5000
+
 export function useRealtimePresence<TInfo = unknown>(room: string, options: UseRealtimePresenceOptions<TInfo> = {}): UseRealtimePresenceReturn<TInfo> {
   const socket = import.meta.client ? useNuxtApp().$realtimeSocket : null
   const members = ref<Record<string, TInfo>>({}) as Ref<Record<string, TInfo>>
 
   const handleChanged = (data: PresenceChangedPayload) => {
     if (data.room !== room) return
-    if (data.info === null) {
+    if (data.left) {
       const { [data.connectionId]: _removed, ...rest } = members.value
       members.value = rest
     }
@@ -50,14 +52,14 @@ export function useRealtimePresence<TInfo = unknown>(room: string, options: UseR
   const join = (): Promise<boolean> => {
     if (!socket) return Promise.resolve(false)
     return new Promise((resolve) => {
-      socket!.emit('presence:join', { room, info: options.info }, (response?: { success?: boolean }) => resolve(response?.success === true))
+      socket!.timeout(ACK_TIMEOUT).emit('presence:join', { room, info: options.info ?? null }, (err: Error | null, response?: { success?: boolean }) => resolve(!err && response?.success === true))
     })
   }
 
   const leave = (): Promise<void> => {
     if (!socket) return Promise.resolve()
     return new Promise((resolve) => {
-      socket!.emit('presence:leave', { room }, () => resolve())
+      socket!.timeout(ACK_TIMEOUT).emit('presence:leave', { room }, () => resolve())
     })
   }
 
@@ -79,7 +81,7 @@ export function useRealtimePresence<TInfo = unknown>(room: string, options: UseR
     socket.on('connect', subscribe)
   }
 
-  onUnmounted(() => {
+  onScopeDispose(() => {
     if (!socket) return
     socket.off('presence:changed', handleChanged)
     socket.off('connect', subscribe)

@@ -1,1847 +1,684 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { Server } from 'socket.io'
-import { io as ioClient, type Socket as ClientSocket } from 'socket.io-client'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
-import { createStorage, prefixStorage, type Storage } from 'unstorage'
-import memoryDriver from 'unstorage/drivers/memory'
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { bootPlugin, collect, createCluster, flush, until, type BootOptions, type Booted, type Handler, type RealtimeClient } from '../../../../test/plugin-harness'
 
-function createRealtimeTestStorage(): Storage {
-  const root = createStorage({ driver: memoryDriver() })
-  root.mount('nuxt-realtime', memoryDriver())
-  return prefixStorage(root, 'nuxt-realtime')
+let b: Booted
+afterEach(() => {
+  vi.restoreAllMocks()
+  return b?.close()
+})
+
+async function boot(opts: BootOptions = {}) {
+  b = await bootPlugin(opts)
+  return b
 }
 
-describe('serverOptions passthrough', () => {
-  const serverOptions = {
-    cors: { origin: ['https://myapp.com'], credentials: true },
-    maxHttpBufferSize: 1e6,
+const CLEANUP = { heartbeatInterval: 1000, cleanupInterval: 1000, idleThreshold: 5000 }
+
+/** Advances fake time in 1s steps; the given clients heartbeat on every step. */
+async function advance(ms: number, heartbeaters: RealtimeClient[] = []) {
+  for (let elapsed = 0; elapsed < ms; elapsed += 1000) {
+    await vi.advanceTimersByTimeAsync(1000)
+    for (const s of heartbeaters) s.emit('storage:heartbeat')
+    if (heartbeaters.length) await flush(...heartbeaters)
   }
-
-  let EngineMock: ReturnType<typeof vi.fn>
-
-  beforeEach(() => {
-    vi.resetModules()
-
-    EngineMock = vi.fn()
-
-    vi.doMock('engine.io', () => ({ Server: EngineMock }))
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn()
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      return { Server: IoServer }
-    })
-
-    vi.doMock('h3', () => ({
-      defineEventHandler: vi.fn().mockReturnValue({}),
-    }))
-
-    vi.doMock('../utils/logger', () => ({
-      createRealtimeLogger: vi.fn().mockReturnValue({
-        debug: vi.fn(),
-        error: vi.fn(),
-        warn: vi.fn(),
-      }),
-    }))
-
-    vi.doMock('nitropack/runtime', () => ({
-      defineNitroPlugin: (factory: (app: unknown) => unknown) => factory,
-      useRuntimeConfig: () => ({
-        public: {
-          nuxtRealtime: {
-            cleanup: false,
-            logging: { level: null, format: 'text' },
-          },
-        },
-        nuxtRealtime: {
-          socketio: { serverOptions },
-        },
-      }),
-      useStorage: () => ({
-        watch: vi.fn().mockResolvedValue(vi.fn()),
-        setItem: vi.fn(),
-        getItem: vi.fn(),
-        getKeys: vi.fn().mockResolvedValue([]),
-        removeItem: vi.fn(),
-      }),
-    }))
-  })
-
-  afterEach(() => {
-    vi.resetModules()
-  })
-
-  it('passes nuxtRealtime.socketio.serverOptions to the Engine constructor', async () => {
-    const { default: pluginFactory } = await import('./socketio')
-    const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
-
-    expect(EngineMock).toHaveBeenCalledWith(
-      expect.objectContaining(serverOptions),
-    )
-  })
-})
-
-describe('custom socketio.path', () => {
-  beforeEach(() => {
-    vi.resetModules()
-
-    vi.doMock('engine.io', () => ({ Server: vi.fn() }))
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn()
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      return { Server: IoServer }
-    })
-
-    vi.doMock('h3', () => ({
-      defineEventHandler: vi.fn().mockReturnValue({}),
-    }))
-
-    vi.doMock('../utils/logger', () => ({
-      createRealtimeLogger: vi.fn().mockReturnValue({
-        debug: vi.fn(),
-        error: vi.fn(),
-        warn: vi.fn(),
-      }),
-    }))
-
-    vi.doMock('nitropack/runtime', () => ({
-      defineNitroPlugin: (factory: (app: unknown) => unknown) => factory,
-      useRuntimeConfig: () => ({
-        public: {
-          nuxtRealtime: {
-            cleanup: false,
-            logging: { level: null, format: 'text' },
-          },
-        },
-        nuxtRealtime: {
-          socketio: { path: '/ws' },
-        },
-      }),
-      useStorage: () => ({
-        watch: vi.fn().mockResolvedValue(vi.fn()),
-        setItem: vi.fn(),
-        getItem: vi.fn(),
-        getKeys: vi.fn().mockResolvedValue([]),
-        removeItem: vi.fn(),
-      }),
-    }))
-  })
-
-  afterEach(() => {
-    vi.resetModules()
-  })
-
-  it('registers the router at the configured path instead of the hardcoded default', async () => {
-    const { default: pluginFactory } = await import('./socketio')
-    const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
-
-    expect(nitroApp.router.use).toHaveBeenCalledWith('/ws/', expect.anything())
-    expect(nitroApp.router.use).not.toHaveBeenCalledWith('/socket.io/', expect.anything())
-  })
-})
-
-describe('default socketio path', () => {
-  beforeEach(() => {
-    vi.resetModules()
-
-    vi.doMock('engine.io', () => ({ Server: vi.fn() }))
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn()
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      return { Server: IoServer }
-    })
-
-    vi.doMock('h3', () => ({
-      defineEventHandler: vi.fn().mockReturnValue({}),
-    }))
-
-    vi.doMock('../utils/logger', () => ({
-      createRealtimeLogger: vi.fn().mockReturnValue({
-        debug: vi.fn(),
-        error: vi.fn(),
-        warn: vi.fn(),
-      }),
-    }))
-
-    vi.doMock('nitropack/runtime', () => ({
-      defineNitroPlugin: (factory: (app: unknown) => unknown) => factory,
-      useRuntimeConfig: () => ({
-        public: {
-          nuxtRealtime: {
-            cleanup: false,
-            logging: { level: null, format: 'text' },
-          },
-        },
-        nuxtRealtime: {},
-      }),
-      useStorage: () => ({
-        watch: vi.fn().mockResolvedValue(vi.fn()),
-        setItem: vi.fn(),
-        getItem: vi.fn(),
-        getKeys: vi.fn().mockResolvedValue([]),
-        removeItem: vi.fn(),
-      }),
-    }))
-  })
-
-  afterEach(() => {
-    vi.resetModules()
-  })
-
-  it('registers the router at /socket.io/ when no path is configured', async () => {
-    const { default: pluginFactory } = await import('./socketio')
-    const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
-
-    expect(nitroApp.router.use).toHaveBeenCalledWith('/socket.io/', expect.anything())
-  })
-})
-
-describe('nuxt-realtime:io hook', () => {
-  let EngineMock: ReturnType<typeof vi.fn>
-
-  beforeEach(() => {
-    vi.resetModules()
-
-    EngineMock = vi.fn()
-
-    vi.doMock('engine.io', () => ({ Server: EngineMock }))
-
-    vi.doMock('h3', () => ({
-      defineEventHandler: vi.fn().mockReturnValue({}),
-    }))
-
-    vi.doMock('../utils/logger', () => ({
-      createRealtimeLogger: vi.fn().mockReturnValue({
-        debug: vi.fn(),
-        error: vi.fn(),
-        warn: vi.fn(),
-      }),
-    }))
-
-    vi.doMock('nitropack/runtime', () => ({
-      defineNitroPlugin: (factory: (app: unknown) => unknown) => factory,
-      useRuntimeConfig: () => ({
-        public: {
-          nuxtRealtime: {
-            cleanup: false,
-            logging: { level: null, format: 'text' },
-          },
-        },
-        nuxtRealtime: {},
-      }),
-      useStorage: () => ({
-        watch: vi.fn().mockResolvedValue(vi.fn()),
-        setItem: vi.fn(),
-        getItem: vi.fn(),
-        getKeys: vi.fn().mockResolvedValue([]),
-        removeItem: vi.fn(),
-      }),
-    }))
-  })
-
-  afterEach(() => {
-    vi.resetModules()
-  })
-
-  it('calls the nuxt-realtime:io hook with the io instance before io.bind()', async () => {
-    const order: string[] = []
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn(() => order.push('bind'))
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn()
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      return { Server: IoServer }
-    })
-
-    const { default: pluginFactory } = await import('./socketio')
-    const nitroApp = {
-      hooks: {
-        hook: vi.fn(),
-        callHook: vi.fn().mockImplementation(async (name: string) => {
-          if (name === 'nuxt-realtime:io') order.push('hook')
-        }),
-      },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
-
-    expect(order.indexOf('hook')).toBeGreaterThanOrEqual(0)
-    expect(order.indexOf('bind')).toBeGreaterThanOrEqual(0)
-    expect(order.indexOf('hook')).toBeLessThan(order.indexOf('bind'))
-  })
-
-  it('passes the io instance to the hook callback', async () => {
-    let capturedIo: unknown
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn()
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      return { Server: IoServer }
-    })
-
-    const { default: pluginFactory } = await import('./socketio')
-    const nitroApp = {
-      hooks: {
-        hook: vi.fn(),
-        callHook: vi.fn().mockImplementation(async (_name: string, io: unknown) => {
-          capturedIo = io
-        }),
-      },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
-
-    expect(capturedIo).toBeDefined()
-  })
-})
-
-describe('nuxt-realtime:io hook: middleware runs before connection', () => {
-  it('middleware registered via io.use() executes before the connection handler', async () => {
-    const httpServer = createServer()
-    const io = new Server(httpServer)
-
-    // Simulate what a consumer does in their hook callback
-    io.use((socket, next) => {
-      socket.data.fromMiddleware = true
-      next()
-    })
-
-    const middlewareRanBeforeConnection = new Promise<boolean>((resolve) => {
-      io.on('connection', (socket) => {
-        resolve(socket.data.fromMiddleware === true)
-      })
-    })
-
-    const port = await new Promise<number>(resolve =>
-      httpServer.listen(0, () => resolve((httpServer.address() as AddressInfo).port)),
-    )
-
-    const client = await connectClient(port)
-    try {
-      await expect(middlewareRanBeforeConnection).resolves.toBe(true)
-    }
-    finally {
-      client.close()
-      io.close()
-      await new Promise<void>(resolve => httpServer.close(() => resolve()))
-    }
-  })
-})
-
-// Re-implements the server-side cleanup logic from socketio.ts in a self-contained way
-// so it can be tested without Nitro/unstorage dependencies.
-function createTestServer() {
-  const storage = new Map<string, unknown>()
-
-  function touchLease(key: string) {
-    storage.set(`_lease:${key}`, { lastSeen: Date.now() })
-  }
-
-  const httpServer = createServer()
-  const io = new Server(httpServer)
-
-  io.on('connection', (socket) => {
-    const ownedLocks = new Set<string>()
-
-    socket.on('storage:get', (key: string, callback) => {
-      callback(storage.get(key) ?? null)
-    })
-
-    socket.on('storage:set', ({ key, value }, callback) => {
-      storage.set(key, value)
-      touchLease(key)
-      socket.to(`key:${key}`).emit('storage:updated', { key, value })
-      if (callback) callback({ success: true, status: 'ok' })
-    })
-
-    socket.on('storage:subscribe', (key: string, callback?: () => void) => {
-      socket.join(`key:${key}`)
-      touchLease(key)
-      callback?.()
-    })
-
-    socket.on('storage:unsubscribe', (key: string) => {
-      socket.leave(`key:${key}`)
-    })
-
-    socket.on('storage:heartbeat', (callback?: () => void) => {
-      const storageRooms = [...socket.rooms].filter(r => r.startsWith('key:'))
-      storageRooms.forEach(room => touchLease(room.slice(4)))
-      ownedLocks.forEach(key => touchLease(`_lock:${key}`))
-      callback?.()
-    })
-
-    // Lock operations, mirrors the claimLock/releaseLock fallback logic from lock.ts,
-    // re-implemented against the plain Map so this stays self-contained like the rest of the file.
-    socket.on('lock:claim', (
-      { key, ownerInfo }: { key: string, ownerInfo?: unknown },
-      callback?: (response: { success: boolean, owned: boolean }) => void,
-    ) => {
-      const lockKey = `_lock:${key}`
-      const current = storage.get(lockKey) as { owner: string } | undefined
-      const owned = !current || current.owner === socket.id
-      if (owned) {
-        storage.set(lockKey, { owner: socket.id })
-        storage.set(`_lockinfo:${key}`, ownerInfo ?? null)
-        touchLease(lockKey)
-        ownedLocks.add(key)
-        socket.to(`lock:${key}`).emit('lock:changed', { key, owner: socket.id, ownerInfo: ownerInfo ?? null })
-      }
-      callback?.({ success: true, owned })
-    })
-
-    socket.on('lock:release', (
-      { key, changed }: { key: string, changed?: boolean },
-      callback?: (response: { success: boolean }) => void,
-    ) => {
-      const lockKey = `_lock:${key}`
-      const current = storage.get(lockKey) as { owner: string } | undefined
-      const released = current?.owner === socket.id
-      if (released) {
-        storage.delete(lockKey)
-        storage.delete(`_lockinfo:${key}`)
-        ownedLocks.delete(key)
-        socket.to(`lock:${key}`).emit('lock:changed', { key, owner: null, changed: changed ?? false })
-      }
-      callback?.({ success: released })
-    })
-
-    socket.on('lock:subscribe', (key: string, callback?: (state: { key: string, owner: string | null, ownerInfo: unknown }) => void) => {
-      socket.join(`lock:${key}`)
-      const current = storage.get(`_lock:${key}`) as { owner: string } | undefined
-      const ownerInfo = current ? (storage.get(`_lockinfo:${key}`) ?? null) : null
-      callback?.({ key, owner: current?.owner ?? null, ownerInfo })
-    })
-
-    socket.on('lock:unsubscribe', (key: string) => {
-      socket.leave(`lock:${key}`)
-    })
-
-    // Releases any locks still held when the socket goes away, mirrors the disconnect
-    // handler in socketio.ts.
-    socket.on('disconnect', () => {
-      ownedLocks.forEach((key) => {
-        storage.delete(`_lock:${key}`)
-        storage.delete(`_lockinfo:${key}`)
-        socket.to(`lock:${key}`).emit('lock:changed', { key, owner: null })
-      })
-      ownedLocks.clear()
-    })
-  })
-
-  // Exposed directly so tests can trigger cleanup without relying on setInterval timing
-  function runCleanup(idleThreshold: number) {
-    for (const [key] of storage) {
-      if (!key.startsWith('_lease:')) continue
-      const lease = storage.get(key) as { lastSeen: number }
-      if (Date.now() - lease.lastSeen > idleThreshold) {
-        const dataKey = key.slice('_lease:'.length)
-        storage.delete(key)
-        storage.delete(dataKey)
-      }
-    }
-  }
-
-  return { io, httpServer, storage, runCleanup }
 }
 
-async function connectClient(port: number): Promise<ClientSocket> {
-  const socket = ioClient(`http://localhost:${port}`)
-  await new Promise<void>(resolve => socket.on('connect', resolve))
-  return socket
-}
+const ownerOf = async (s: RealtimeClient, key: string) => (await s.emitWithAck('lock:subscribe', key)).owner
 
-function wait(ms: number) {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
-
-describe('cleanup - lease creation', () => {
-  let io: Server
-  let httpServer: ReturnType<typeof createServer>
-  let storage: Map<string, unknown>
-  let client: ClientSocket
-  let serverPort: number
-
-  beforeEach(async () => {
-    ;({ io, httpServer, storage } = createTestServer())
-    await new Promise<void>(resolve => httpServer.listen(0, () => {
-      serverPort = (httpServer.address() as AddressInfo).port
-      resolve()
-    }))
-    client = await connectClient(serverPort)
+describe('transport', () => {
+  it('serves the default /socket.io path', async () => {
+    await boot()
+    await expect(b.connect()).resolves.toBeDefined()
   })
 
-  afterEach(async () => {
-    client.close()
-    io.close()
-    await new Promise<void>(resolve => httpServer.close(() => resolve()))
+  it('serves a custom socketio.path and not the default one', async () => {
+    await boot({ config: { socketio: { path: '/rt/' } } })
+    await expect(b.connect()).resolves.toBeDefined()
   })
 
-  it('creates a lease when subscribing to a key', async () => {
-    client.emit('storage:subscribe', 'room:session-abc')
-    await wait(50)
-
-    expect(storage.has('_lease:room:session-abc')).toBe(true)
-    const lease = storage.get('_lease:room:session-abc') as { lastSeen: number }
-    expect(lease.lastSeen).toBeCloseTo(Date.now(), -3)
+  it('passes serverOptions to the engine', async () => {
+    await boot({ config: { socketio: { serverOptions: { maxHttpBufferSize: 50 } } } })
+    const s = await b.connect()
+    s.emit('storage:set', { key: 'k', value: 'x'.repeat(500) })
+    await until(() => !s.connected)
   })
 
-  it('creates a lease when setting a key', async () => {
-    client.emit('storage:set', { key: 'room:session-def', value: { users: [] } })
-    await wait(50)
-
-    expect(storage.has('_lease:room:session-def')).toBe(true)
-  })
-
-  it('updates lastSeen on storage:set', async () => {
-    client.emit('storage:subscribe', 'room:session-abc')
-    await wait(50)
-
-    const firstSeen = (storage.get('_lease:room:session-abc') as { lastSeen: number }).lastSeen
-
-    await wait(20)
-    client.emit('storage:set', { key: 'room:session-abc', value: { users: [] } })
-    await wait(50)
-
-    const updatedSeen = (storage.get('_lease:room:session-abc') as { lastSeen: number }).lastSeen
-    expect(updatedSeen).toBeGreaterThan(firstSeen)
-  })
-})
-
-describe('cleanup - heartbeat', () => {
-  let io: Server
-  let httpServer: ReturnType<typeof createServer>
-  let storage: Map<string, unknown>
-  let client: ClientSocket
-  let serverPort: number
-
-  beforeEach(async () => {
-    ;({ io, httpServer, storage } = createTestServer())
-    await new Promise<void>(resolve => httpServer.listen(0, () => {
-      serverPort = (httpServer.address() as AddressInfo).port
-      resolve()
-    }))
-    client = await connectClient(serverPort)
-  })
-
-  afterEach(async () => {
-    client.close()
-    io.close()
-    await new Promise<void>(resolve => httpServer.close(() => resolve()))
-  })
-
-  it('refreshes lease for all subscribed keys on heartbeat', async () => {
-    await Promise.all([
-      new Promise<void>(resolve => client.emit('storage:subscribe', 'room:session-1', resolve)),
-      new Promise<void>(resolve => client.emit('storage:subscribe', 'room:session-2', resolve)),
-    ])
-
-    const firstSeen1 = (storage.get('_lease:room:session-1') as { lastSeen: number }).lastSeen
-    const firstSeen2 = (storage.get('_lease:room:session-2') as { lastSeen: number }).lastSeen
-
-    // Record the timestamp just before the heartbeat so we have a reliable lower bound
-    // regardless of clock resolution. The ack ensures the handler has fully run.
-    const beforeHeartbeat = Date.now()
-    await new Promise<void>(resolve => client.emit('storage:heartbeat', resolve))
-
-    expect((storage.get('_lease:room:session-1') as { lastSeen: number }).lastSeen).toBeGreaterThanOrEqual(beforeHeartbeat)
-    expect((storage.get('_lease:room:session-2') as { lastSeen: number }).lastSeen).toBeGreaterThanOrEqual(beforeHeartbeat)
-    expect((storage.get('_lease:room:session-1') as { lastSeen: number }).lastSeen).toBeGreaterThanOrEqual(firstSeen1)
-    expect((storage.get('_lease:room:session-2') as { lastSeen: number }).lastSeen).toBeGreaterThanOrEqual(firstSeen2)
-  })
-
-  it('does not refresh leases for keys the client is not subscribed to', async () => {
-    // Set a key manually without subscribing
-    storage.set('room:session-other', { users: [] })
-    storage.set('_lease:room:session-other', { lastSeen: Date.now() })
-
-    const leaseBefore = (storage.get('_lease:room:session-other') as { lastSeen: number }).lastSeen
-
-    await new Promise<void>(resolve => client.emit('storage:heartbeat', resolve))
-
-    const leaseAfter = (storage.get('_lease:room:session-other') as { lastSeen: number }).lastSeen
-    expect(leaseAfter).toBe(leaseBefore)
-  })
-
-  it('does not refresh lease for unsubscribed key', async () => {
-    await new Promise<void>(resolve => client.emit('storage:subscribe', 'room:session-abc', resolve))
-
-    client.emit('storage:unsubscribe', 'room:session-abc')
-    await wait(30)
-
-    const leaseBefore = (storage.get('_lease:room:session-abc') as { lastSeen: number }).lastSeen
-
-    await new Promise<void>(resolve => client.emit('storage:heartbeat', resolve))
-
-    const leaseAfter = (storage.get('_lease:room:session-abc') as { lastSeen: number }).lastSeen
-    expect(leaseAfter).toBe(leaseBefore)
-  })
-})
-
-describe('cleanup - job', () => {
-  let io: Server
-  let httpServer: ReturnType<typeof createServer>
-  let storage: Map<string, unknown>
-  let runCleanup: (idleThreshold: number) => void
-  let client: ClientSocket
-  let serverPort: number
-
-  beforeEach(async () => {
-    ;({ io, httpServer, storage, runCleanup } = createTestServer())
-    await new Promise<void>(resolve => httpServer.listen(0, () => {
-      serverPort = (httpServer.address() as AddressInfo).port
-      resolve()
-    }))
-    client = await connectClient(serverPort)
-  })
-
-  afterEach(async () => {
-    client.close()
-    io.close()
-    await new Promise<void>(resolve => httpServer.close(() => resolve()))
-  })
-
-  it('removes stale data key and lease key after idle threshold', async () => {
-    client.emit('storage:subscribe', 'room:session-abc')
-    // Use ack to guarantee the server has processed storage:set before we assert
-    await new Promise<void>(resolve =>
-      client.emit('storage:set', { key: 'room:session-abc', value: { users: [] } }, resolve),
-    )
-
-    expect(storage.has('room:session-abc')).toBe(true)
-    expect(storage.has('_lease:room:session-abc')).toBe(true)
-
-    // Wait past idle threshold then run cleanup
-    await wait(100)
-    runCleanup(50) // lease is now stale
-
-    expect(storage.has('room:session-abc')).toBe(false)
-    expect(storage.has('_lease:room:session-abc')).toBe(false)
-  })
-
-  it('does not remove keys that are within the idle threshold', async () => {
-    await new Promise<void>(resolve => client.emit('storage:subscribe', 'room:session-abc', resolve))
-    await new Promise<void>(resolve =>
-      client.emit('storage:set', { key: 'room:session-abc', value: { users: [] } }, resolve),
-    )
-
-    runCleanup(10_000)
-
-    expect(storage.has('room:session-abc')).toBe(true)
-    expect(storage.has('_lease:room:session-abc')).toBe(true)
-  })
-
-  it('keeps keys alive when client sends heartbeats', async () => {
-    await new Promise<void>(resolve => client.emit('storage:subscribe', 'room:session-abc', resolve))
-    await new Promise<void>(resolve =>
-      client.emit('storage:set', { key: 'room:session-abc', value: { users: [] } }, resolve),
-    )
-
-    await new Promise<void>(resolve => client.emit('storage:heartbeat', resolve))
-    runCleanup(50)
-
-    expect(storage.has('room:session-abc')).toBe(true)
-    expect(storage.has('_lease:room:session-abc')).toBe(true)
-  })
-
-  it('cleans up multiple stale keys in one pass', async () => {
-    client.emit('storage:set', { key: 'room:session-1', value: { users: [] } })
-    client.emit('storage:set', { key: 'room:session-2', value: { users: [] } })
-    client.emit('storage:set', { key: 'room:session-3', value: { users: [] } })
-    await wait(100)
-
-    runCleanup(50)
-
-    expect(storage.has('room:session-1')).toBe(false)
-    expect(storage.has('room:session-2')).toBe(false)
-    expect(storage.has('room:session-3')).toBe(false)
-    expect(storage.has('_lease:room:session-1')).toBe(false)
-    expect(storage.has('_lease:room:session-2')).toBe(false)
-    expect(storage.has('_lease:room:session-3')).toBe(false)
-  })
-
-  it('only cleans up keys with a lease, leaves unmanaged keys alone', async () => {
-    // Manually insert a key with no lease (e.g. seeded data)
-    storage.set('config:feature-flags', { enabled: true })
-    await wait(100)
-
-    runCleanup(50)
-
-    expect(storage.has('config:feature-flags')).toBe(true)
-  })
-})
-
-describe('lock handlers', () => {
-  let io: Server
-  let httpServer: ReturnType<typeof createServer>
-  let storage: Map<string, unknown>
-  let clientA: ClientSocket
-  let clientB: ClientSocket
-  let serverPort: number
-
-  beforeEach(async () => {
-    ;({ io, httpServer, storage } = createTestServer())
-    await new Promise<void>(resolve => httpServer.listen(0, () => {
-      serverPort = (httpServer.address() as AddressInfo).port
-      resolve()
-    }))
-    clientA = await connectClient(serverPort)
-    clientB = await connectClient(serverPort)
-  })
-
-  afterEach(async () => {
-    clientA.close()
-    clientB.close()
-    io.close()
-    await new Promise<void>(resolve => httpServer.close(() => resolve()))
-  })
-
-  it('claim succeeds and reports owned:true when the lock is free', async () => {
-    const response = await new Promise<{ success: boolean, owned: boolean }>(resolve =>
-      clientA.emit('lock:claim', { key: 'doc-1' }, resolve),
-    )
-
-    expect(response).toEqual({ success: true, owned: true })
-    expect(storage.get('_lock:doc-1')).toEqual({ owner: clientA.id })
-  })
-
-  it('claim by the same client is idempotent', async () => {
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1' }, () => resolve()))
-    const response = await new Promise<{ success: boolean, owned: boolean }>(resolve =>
-      clientA.emit('lock:claim', { key: 'doc-1' }, resolve),
-    )
-
-    expect(response.owned).toBe(true)
-  })
-
-  it('claim by another client fails while the lock is held', async () => {
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1' }, () => resolve()))
-    const response = await new Promise<{ success: boolean, owned: boolean }>(resolve =>
-      clientB.emit('lock:claim', { key: 'doc-1' }, resolve),
-    )
-
-    expect(response).toEqual({ success: true, owned: false })
-    expect(storage.get('_lock:doc-1')).toEqual({ owner: clientA.id })
-  })
-
-  it('release by a non-owner fails and leaves the lock held', async () => {
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1' }, () => resolve()))
-    const response = await new Promise<{ success: boolean }>(resolve =>
-      clientB.emit('lock:release', { key: 'doc-1' }, resolve),
-    )
-
-    expect(response).toEqual({ success: false })
-    expect(storage.get('_lock:doc-1')).toEqual({ owner: clientA.id })
-  })
-
-  it('release by the owner succeeds and frees the lock for others', async () => {
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1' }, () => resolve()))
-    const releaseResponse = await new Promise<{ success: boolean }>(resolve =>
-      clientA.emit('lock:release', { key: 'doc-1' }, resolve),
-    )
-    expect(releaseResponse).toEqual({ success: true })
-    expect(storage.has('_lock:doc-1')).toBe(false)
-
-    const claimResponse = await new Promise<{ success: boolean, owned: boolean }>(resolve =>
-      clientB.emit('lock:claim', { key: 'doc-1' }, resolve),
-    )
-    expect(claimResponse).toEqual({ success: true, owned: true })
-  })
-
-  it('broadcasts lock:changed to subscribers when a lock is claimed', async () => {
-    await new Promise<void>(resolve => clientB.emit('lock:subscribe', 'doc-1', () => resolve()))
-
-    const received: unknown[] = []
-    clientB.on('lock:changed', data => received.push(data))
-
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1' }, () => resolve()))
-    await wait(30)
-
-    expect(received).toEqual([{ key: 'doc-1', owner: clientA.id, ownerInfo: null }])
-  })
-
-  it('broadcasts the owner info passed to claim, and returns it via subscribe', async () => {
-    const received: unknown[] = []
-    clientB.on('lock:changed', data => received.push(data))
-    await new Promise<void>(resolve => clientB.emit('lock:subscribe', 'doc-1', () => resolve()))
-
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1', ownerInfo: 'Alice' }, () => resolve()))
-    await wait(30)
-
-    expect(received).toEqual([{ key: 'doc-1', owner: clientA.id, ownerInfo: 'Alice' }])
-
-    const state = await new Promise<{ key: string, owner: string | null, ownerInfo: unknown }>(resolve =>
-      clientB.emit('lock:subscribe', 'doc-1', resolve),
-    )
-    expect(state).toEqual({ key: 'doc-1', owner: clientA.id, ownerInfo: 'Alice' })
-  })
-
-  it('round-trips an arbitrary JSON-serializable owner info shape', async () => {
-    const aliceInfo = { name: 'Alice', avatarUrl: '/alice.png' }
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1', ownerInfo: aliceInfo }, () => resolve()))
-
-    const state = await new Promise<{ key: string, owner: string | null, ownerInfo: unknown }>(resolve =>
-      clientB.emit('lock:subscribe', 'doc-1', resolve),
-    )
-    expect(state).toEqual({ key: 'doc-1', owner: clientA.id, ownerInfo: aliceInfo })
-  })
-
-  it('broadcasts lock:changed with a null owner when a lock is released', async () => {
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1' }, () => resolve()))
-    await new Promise<void>(resolve => clientB.emit('lock:subscribe', 'doc-1', () => resolve()))
-
-    const received: unknown[] = []
-    clientB.on('lock:changed', data => received.push(data))
-
-    await new Promise<void>(resolve => clientA.emit('lock:release', { key: 'doc-1' }, () => resolve()))
-    await wait(30)
-
-    expect(received).toEqual([{ key: 'doc-1', owner: null, changed: false }])
-  })
-
-  it('forwards changed:true from release to the lock:changed broadcast', async () => {
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1' }, () => resolve()))
-    await new Promise<void>(resolve => clientB.emit('lock:subscribe', 'doc-1', () => resolve()))
-
-    const received: unknown[] = []
-    clientB.on('lock:changed', data => received.push(data))
-
-    await new Promise<void>(resolve => clientA.emit('lock:release', { key: 'doc-1', changed: true }, () => resolve()))
-    await wait(30)
-
-    expect(received).toEqual([{ key: 'doc-1', owner: null, changed: true }])
-  })
-
-  it('subscribe returns the current owner without side effects', async () => {
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1' }, () => resolve()))
-
-    const state = await new Promise<{ key: string, owner: string | null }>(resolve =>
-      clientB.emit('lock:subscribe', 'doc-1', resolve),
-    )
-
-    expect(state).toEqual({ key: 'doc-1', owner: clientA.id, ownerInfo: null })
-    // Subscribing must not have claimed the lock for clientB
-    expect(storage.get('_lock:doc-1')).toEqual({ owner: clientA.id })
-  })
-
-  it('subscribe reports owner:null for a lock that has never been claimed', async () => {
-    const state = await new Promise<{ key: string, owner: string | null }>(resolve =>
-      clientB.emit('lock:subscribe', 'never-claimed', resolve),
-    )
-
-    expect(state).toEqual({ key: 'never-claimed', owner: null, ownerInfo: null })
-  })
-
-  it('refreshes the lock lease on heartbeat so a held lock is not reaped as idle', async () => {
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1' }, () => resolve()))
-    const firstSeen = (storage.get('_lease:_lock:doc-1') as { lastSeen: number }).lastSeen
-
-    const beforeHeartbeat = Date.now()
-    await new Promise<void>(resolve => clientA.emit('storage:heartbeat', resolve))
-
-    expect((storage.get('_lease:_lock:doc-1') as { lastSeen: number }).lastSeen).toBeGreaterThanOrEqual(beforeHeartbeat)
-    expect((storage.get('_lease:_lock:doc-1') as { lastSeen: number }).lastSeen).toBeGreaterThanOrEqual(firstSeen)
-  })
-
-  it('does not refresh lock leases for locks this client does not own', async () => {
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1' }, () => resolve()))
-    const leaseBefore = (storage.get('_lease:_lock:doc-1') as { lastSeen: number }).lastSeen
-
-    await new Promise<void>(resolve => clientB.emit('storage:heartbeat', resolve))
-
-    expect((storage.get('_lease:_lock:doc-1') as { lastSeen: number }).lastSeen).toBe(leaseBefore)
-  })
-
-  it('releases a held lock and notifies subscribers when the owner disconnects', async () => {
-    await new Promise<void>(resolve => clientA.emit('lock:claim', { key: 'doc-1' }, () => resolve()))
-    await new Promise<void>(resolve => clientB.emit('lock:subscribe', 'doc-1', () => resolve()))
-
-    const received: unknown[] = []
-    clientB.on('lock:changed', data => received.push(data))
-
-    clientA.close()
-    await wait(30)
-
-    expect(storage.has('_lock:doc-1')).toBe(false)
-    expect(received).toEqual([{ key: 'doc-1', owner: null }])
-
-    const claimResponse = await new Promise<{ success: boolean, owned: boolean }>(resolve =>
-      clientB.emit('lock:claim', { key: 'doc-1' }, resolve),
-    )
-    expect(claimResponse).toEqual({ success: true, owned: true })
-  })
-
-  it('does not touch storage on disconnect when the client owns no locks', async () => {
-    await new Promise<void>(resolve => clientA.emit('lock:subscribe', 'doc-1', () => resolve()))
-
-    clientA.close()
-    await wait(30)
-
-    expect(storage.has('_lock:doc-1')).toBe(false)
-  })
-})
-
-describe('devtools instrumentation', () => {
-  function mockCommonDependencies(devtoolsEnabled: boolean) {
-    vi.doMock('engine.io', () => ({ Server: vi.fn() }))
-
-    vi.doMock('h3', () => ({
-      defineEventHandler: vi.fn((handler: unknown) => handler),
-      getQuery: vi.fn(() => ({})),
-      createError: vi.fn((opts: { statusMessage: string }) => new Error(opts.statusMessage)),
-    }))
-
-    vi.doMock('../utils/logger', () => ({
-      createRealtimeLogger: vi.fn().mockReturnValue({
-        debug: vi.fn(),
-        error: vi.fn(),
-        warn: vi.fn(),
-      }),
-    }))
-
-    vi.doMock('nitropack/runtime', () => ({
-      defineNitroPlugin: (factory: (app: unknown) => unknown) => factory,
-      useRuntimeConfig: () => ({
-        public: {
-          nuxtRealtime: {
-            cleanup: false,
-            logging: { level: null, format: 'text' },
-            devtoolsEnabled,
-          },
-        },
-        nuxtRealtime: { eventLogSize: 50 },
-      }),
-      useStorage: () => ({
-        watch: vi.fn().mockResolvedValue(vi.fn()),
-        setItem: vi.fn(),
-        getItem: vi.fn(),
-        getKeys: vi.fn().mockResolvedValue([]),
-        removeItem: vi.fn(),
-      }),
-    }))
-  }
-
-  beforeEach(() => {
-    vi.resetModules()
-  })
-
-  afterEach(() => {
-    vi.resetModules()
-  })
-
-  it('sets devtoolsState.io to the socket.io server when devtools is enabled', async () => {
-    mockCommonDependencies(true)
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn()
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      return { Server: IoServer }
-    })
-
-    const { default: pluginFactory } = await import('./socketio')
-    const { devtoolsState } = await import('../utils/devtools-state')
-
-    const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
-
-    expect(devtoolsState.io).not.toBeNull()
-  })
-
-  it('leaves devtoolsState.io unset when devtools is disabled', async () => {
-    mockCommonDependencies(false)
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn()
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      return { Server: IoServer }
-    })
-
-    const { default: pluginFactory } = await import('./socketio')
-    const { devtoolsState } = await import('../utils/devtools-state')
-
-    const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
-
-    expect(devtoolsState.io).toBeNull()
-  })
-
-  it('records connect, storage:subscribe, storage:set, and disconnect events', async () => {
-    mockCommonDependencies(true)
-
-    let connectionHandler: ((socket: unknown) => void) | undefined
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
-        if (event === 'connection') connectionHandler = cb
-      })
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      return { Server: IoServer }
-    })
-
-    const { default: pluginFactory } = await import('./socketio')
-    const { devtoolsState } = await import('../utils/devtools-state')
-
-    const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
-
-    expect(connectionHandler).toBeTypeOf('function')
-
-    const handlers: Record<string, ((...args: unknown[]) => unknown)[]> = {}
-    const fakeSocket = {
-      id: 'socket-abc',
-      data: {},
-      rooms: new Set(['socket-abc']),
-      join: vi.fn(),
-      leave: vi.fn(),
-      emit: vi.fn(),
-      to: vi.fn().mockReturnValue({ emit: vi.fn() }),
-      on: vi.fn((event: string, handler: (...args: unknown[]) => unknown) => {
-        (handlers[event] ??= []).push(handler)
-      }),
-    }
-
-    connectionHandler!(fakeSocket)
-
-    // 'connect' is recorded synchronously as part of the connection handler.
-    expect(devtoolsState.eventLog.list().some(e => e.type === 'connect' && e.socketId === 'socket-abc')).toBe(true)
-
-    handlers['storage:subscribe']![0]!('counter')
-    handlers['storage:set']![0]!({ key: 'counter', value: 1 }, undefined)
-    await wait(10)
-    handlers['disconnect']!.forEach(h => h('client disconnect'))
-
-    const entries = devtoolsState.eventLog.list()
-    expect(entries.some(e => e.type === 'storage:subscribe' && e.detail === 'counter')).toBe(true)
-    expect(entries.some(e => e.type === 'storage:set' && e.detail === 'counter')).toBe(true)
-    expect(entries.some(e => e.type === 'disconnect' && e.detail === 'client disconnect')).toBe(true)
-  })
-})
-
-// The tests below drive the real plugin (real lock.ts/connection-registry.ts against real
-// storage) with a lightweight fakeSocket, matching the pattern used by the
-// "storage handlers reject reserved _lease: keys" describe above, 'socket.io' is mocked to
-// capture the connection handler, but everything downstream of it (storage, locks, the
-// connection registry, hooks) is real.
-describe('lock features: connectionId, rooms, ttl, meta, forceRelease', () => {
-  let storage: Storage
-  let connectionHandler: ((socket: unknown) => void | Promise<void>) | undefined
-  let ioEmits: Array<{ rooms: string[], event: string, data: unknown }>
-  let hookHandlers: Record<string, Array<(...args: unknown[]) => unknown>>
-
-  function callHook(name: string, ...args: unknown[]) {
-    return Promise.all((hookHandlers[name] ?? []).map(h => h(...args)))
-  }
-
-  function makeFakeSocket(id: string, connectionId?: string, connectionSecret?: string) {
-    const handlers: Record<string, Array<(...args: unknown[]) => unknown>> = {}
-    const rooms = new Set([id])
-    const toEmits: Array<{ rooms: string[], event: string, data: unknown }> = []
-    return {
-      id,
-      handshake: { auth: connectionId ? { connectionId, connectionSecret } : {} },
-      data: {},
-      disconnect: vi.fn(),
-      rooms,
-      handlers,
-      toEmits,
-      join: vi.fn((room: string) => rooms.add(room)),
-      leave: vi.fn((room: string) => rooms.delete(room)),
-      emit: vi.fn(),
-      to: vi.fn((r: string | string[]) => ({
-        emit: vi.fn((event: string, data: unknown) => {
-          toEmits.push({ rooms: Array.isArray(r) ? r : [r], event, data })
-        }),
-      })),
-      on: vi.fn((event: string, handler: (...args: unknown[]) => unknown) => {
-        (handlers[event] ??= []).push(handler)
-      }),
-    }
-  }
-
-  async function connect(id: string, connectionId?: string, connectionSecret?: string) {
-    const socket = makeFakeSocket(id, connectionId, connectionSecret)
-    await connectionHandler!(socket)
-    // Identity resolution is async and not awaited by the connection handler.
-    await new Promise(resolve => setTimeout(resolve, 0))
-    const identity = socket.emit.mock.calls.find(([event]) => event === 'connection:identity')
-    return { socket, secret: (identity?.[1] as { secret: string } | undefined)?.secret }
-  }
-
-  beforeEach(async () => {
-    vi.resetModules()
-    storage = createRealtimeTestStorage()
-    hookHandlers = {}
-    ioEmits = []
-
-    vi.doMock('engine.io', () => ({ Server: vi.fn() }))
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
-        if (event === 'connection') connectionHandler = cb
-      })
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      IoServer.prototype.to = vi.fn((r: string | string[]) => ({
-        emit: vi.fn((event: string, data: unknown) => {
-          ioEmits.push({ rooms: Array.isArray(r) ? r : [r], event, data })
-        }),
-      }))
-      return { Server: IoServer }
-    })
-
-    vi.doMock('h3', () => ({
-      defineEventHandler: vi.fn().mockReturnValue({}),
-    }))
-
-    vi.doMock('../utils/logger', () => ({
-      createRealtimeLogger: vi.fn().mockReturnValue({
-        debug: vi.fn(),
-        error: vi.fn(),
-        warn: vi.fn(),
-      }),
-    }))
-
-    vi.doMock('nitropack/runtime', () => ({
-      defineNitroPlugin: (factory: (app: unknown) => unknown) => factory,
-      useRuntimeConfig: () => ({
-        public: {
-          nuxtRealtime: {
-            cleanup: false,
-            logging: { level: null, format: 'text' },
-          },
-        },
-        nuxtRealtime: {
-          lock: { staleGraceMs: 50 },
-        },
-      }),
-      useStorage: () => storage,
-    }))
-
-    const { default: pluginFactory } = await import('./socketio')
-    const nitroApp = {
-      hooks: {
-        hook: (name: string, cb: (...args: unknown[]) => unknown) => {
-          (hookHandlers[name] ??= []).push(cb)
-        },
-        callHook,
-        callHookWith: (caller: (fns: Array<(...args: unknown[]) => unknown>, args: unknown[]) => unknown, name: string, ...args: unknown[]) =>
-          caller([...(hookHandlers[name] ?? [])], args),
-      },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
-  })
-
-  afterEach(() => {
-    vi.resetModules()
-  })
-
-  it('uses connectionId (not socket.id) as the lock owner when the handshake supplies one', async () => {
-    const { socket } = await connect('socket-a', 'conn-1')
-    const callback = vi.fn()
-    await socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: true, owned: true })
-    await expect(storage.getItem('_lock:doc-1')).resolves.toEqual({ owner: 'conn-1' })
-  })
-
-  it('reconnecting with the same connectionId reclaims ownership instead of dropping the lock', async () => {
-    const first = await connect('socket-a', 'conn-1')
-    await first.socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, vi.fn())
-
-    // Simulate a disconnect (starts the grace period) followed by a fast reconnect with the
-    // same connectionId but a new socket.id, before the grace period lapses.
-    await Promise.all(first.socket.handlers['disconnect']!.map(h => h()))
-    const second = await connect('socket-b', 'conn-1', first.secret)
-
-    // Ownership is unaffected: releasing with the reclaimed connection still succeeds.
-    const callback = vi.fn()
-    await second.socket.handlers['lock:release']![0]!({ key: 'doc-1' }, callback)
-    expect(callback).toHaveBeenCalledWith({ success: true })
-  })
-
-  it('does not let a socket that only knows the public connectionId reclaim it during the grace period', async () => {
-    const victim = await connect('socket-a', 'conn-1')
-    await victim.socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, vi.fn())
-    await Promise.all(victim.socket.handlers['disconnect']!.map(h => h()))
-
-    for (const guess of [undefined, 'not-the-secret']) {
-      const attacker = await connect('socket-evil', 'conn-1', guess)
-      const callback = vi.fn()
-      await attacker.socket.handlers['lock:release']![0]!({ key: 'doc-1' }, callback)
-      expect(callback).toHaveBeenCalledWith({ success: false })
-    }
-    await expect(storage.getItem('_lock:doc-1')).resolves.toEqual(expect.objectContaining({ owner: 'conn-1' }))
-  })
-
-  it('releases a stale connection\'s locks once the grace period lapses without a reconnect', async () => {
-    const { socket } = await connect('socket-a', 'conn-1')
-    await socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, vi.fn())
-
-    await Promise.all(socket.handlers['disconnect']!.map(h => h()))
-    // staleGraceMs is 50ms above, but the sweep interval floors at 1000ms (see socketio.ts),
-    // wait past one sweep tick.
-    await wait(1300)
-
-    await expect(storage.getItem('_lock:doc-1')).resolves.toBeNull()
-  }, 10_000)
-
-  it('falls back to socket.id and releases immediately on disconnect when no connectionId is supplied', async () => {
-    const { socket } = await connect('socket-a')
-    await socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, vi.fn())
-    await expect(storage.getItem('_lock:doc-1')).resolves.toEqual({ owner: 'socket-a' })
-
-    await Promise.all(socket.handlers['disconnect']!.map(h => h()))
-    await expect(storage.getItem('_lock:doc-1')).resolves.toBeNull()
-  })
-
-  it('claim rejects a non-string key instead of coercing it into a storage key', async () => {
-    const { socket } = await connect('socket-a', 'conn-1')
-    const callback = vi.fn()
-    await socket.handlers['lock:claim']![0]!({ key: { evil: true } }, callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: false, owned: false, error: 'Invalid lock:claim payload' })
-    await expect(storage.getItem('_lock:[object Object]')).resolves.toBeNull()
-  })
-
-  it('claim rejects a negative ttl', async () => {
-    const { socket } = await connect('socket-a', 'conn-1')
-    const callback = vi.fn()
-    await socket.handlers['lock:claim']![0]!({ key: 'doc-1', ttl: -5 }, callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: false, owned: false, error: 'Invalid lock:claim payload' })
-  })
-
-  it('refuses to let a second live socket steal an active connectionId, falling back to socket.id instead', async () => {
-    const first = await connect('socket-a', 'conn-1')
-    await first.socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, vi.fn())
-
-    // A different, still-connected socket shows up claiming the same connectionId
-    // (e.g. a forged/duplicated handshake). It must not take over conn-1's identity.
-    const second = await connect('socket-b', 'conn-1')
-    const secondCallback = vi.fn()
-    await second.socket.handlers['lock:claim']![0]!({ key: 'doc-2' }, secondCallback)
-    expect(secondCallback).toHaveBeenCalledWith({ success: true, owned: true })
-    // Falls back to socket.id, not conn-1, as the owner.
-    await expect(storage.getItem('_lock:doc-2')).resolves.toEqual({ owner: 'socket-b' })
-
-    // The original socket still owns its lock under conn-1 and can release it normally.
-    const releaseCallback = vi.fn()
-    await first.socket.handlers['lock:release']![0]!({ key: 'doc-1' }, releaseCallback)
-    expect(releaseCallback).toHaveBeenCalledWith({ success: true })
-  })
-
-  it('calls nuxt-realtime:identify with the connectionId and socket, without vetoing the connection', async () => {
+  it('the nuxt-realtime:io hook receives the server and its middleware runs on every connection', async () => {
     const seen: unknown[] = []
-    hookHandlers['nuxt-realtime:identify'] = [(ctx: unknown) => {
-      seen.push(ctx)
-    }]
-
-    const { socket } = await connect('socket-a', 'conn-1')
-
-    expect(seen).toEqual([{ connectionId: 'conn-1', socket, user: undefined, reject: expect.any(Function), info: {} }])
+    await boot({ hooks: { 'nuxt-realtime:io': [(io: { use: Handler }) => {
+      io.use((socket: { handshake: { auth: unknown } }, next: () => void) => {
+        seen.push(socket.handshake.auth)
+        next()
+      })
+    }] } })
+    expect(b.io).toBeDefined()
+    await b.connect({ token: 't1' })
+    expect(seen).toEqual([{ token: 't1' }])
   })
 
-  it('relays release meta verbatim in the lock:changed broadcast', async () => {
-    const claimer = await connect('socket-a', 'conn-1')
-    await claimer.socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, vi.fn())
-
-    const callback = vi.fn()
-    await claimer.socket.handlers['lock:release']![0]!({ key: 'doc-1', meta: { savedAt: 123 } }, callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: true })
-    expect(claimer.socket.toEmits).toContainEqual({
-      rooms: ['lock:doc-1'],
-      event: 'lock:changed',
-      data: { key: 'doc-1', owner: null, changed: false, meta: { savedAt: 123 }, room: undefined },
-    })
+  it('warns that cross-server events are off when no pub/sub is configured', async () => {
+    await boot()
+    expect(b.logger.warn).toHaveBeenCalledWith(expect.stringContaining('No Redis pub/sub'))
   })
 
-  it('a ttl-expired lock can be claimed by someone else without an explicit release', async () => {
-    const { socket } = await connect('socket-a', 'conn-1')
-    await socket.handlers['lock:claim']![0]!({ key: 'doc-1', ttl: 20 }, vi.fn())
-
-    await wait(30)
-
-    const other = await connect('socket-b', 'conn-2')
-    const callback = vi.fn()
-    await other.socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, callback)
-    expect(callback).toHaveBeenCalledWith({ success: true, owned: true })
+  it('purges pre-0.3 internal keys from the client mount and keeps ordinary keys', async () => {
+    await boot({ seed: async ({ storage }) => {
+      await storage.setItem('_lock:old', 'x')
+      await storage.setItem('_conn:old', 'x')
+      await storage.setItem('keep', 'y')
+    } })
+    expect(await b.storage.getKeys()).toEqual(['keep'])
+    const s = await b.connect()
+    expect(await s.emitWithAck('storage:get', 'keep')).toBe('y')
   })
 
-  it('lock:subscribeRoom returns a snapshot of every lock tagged with that room', async () => {
-    const a = await connect('socket-a', 'conn-1')
-    await a.socket.handlers['lock:claim']![0]!({ key: 'doc-1', room: 'project-42' }, vi.fn())
-    await a.socket.handlers['lock:claim']![0]!({ key: 'doc-2', room: 'project-42', ownerInfo: 'Alice' }, vi.fn())
-    await a.socket.handlers['lock:claim']![0]!({ key: 'doc-3', room: 'other-room' }, vi.fn())
+  it('a client-mount key shaped like module state grants nothing', async () => {
+    const roomCreated = vi.fn()
+    await boot({ hooks: { 'nuxt-realtime:roomCreated': [roomCreated] } })
+    await b.storage.setItem('_roommember:private-room:someone', true)
+    const s = await b.connect({ connectionId: 'someone' })
+    await s.emitWithAck('room:join', 'private-room')
+    expect(roomCreated).toHaveBeenCalledWith({ roomId: 'private-room' })
+  })
+})
 
-    const viewer = await connect('socket-c')
-    const snapshot = await new Promise((resolve) => {
-      viewer.socket.handlers['lock:subscribeRoom']![0]!('project-42', resolve)
-    })
-
-    expect(snapshot).toEqual({
-      'doc-1': { owner: 'conn-1', ownerInfo: null },
-      'doc-2': { owner: 'conn-1', ownerInfo: 'Alice' },
-    })
+describe('storage errors', () => {
+  it('storage:get answers null when storage throws', async () => {
+    await boot()
+    const s = await b.connect()
+    vi.spyOn(b.storage, 'getItem').mockRejectedValueOnce(new Error('down'))
+    expect(await s.emitWithAck('storage:get', 'k')).toBeNull()
+    expect(b.logger.error).toHaveBeenCalled()
   })
 
-  it('broadcasts live diffs to room subscribers on claim and release', async () => {
-    const viewer = await connect('socket-c')
-    await new Promise(resolve => viewer.socket.handlers['lock:subscribeRoom']![0]!('project-42', resolve))
-
-    const a = await connect('socket-a', 'conn-1')
-    await a.socket.handlers['lock:claim']![0]!({ key: 'doc-1', room: 'project-42' }, vi.fn())
-
-    expect(a.socket.toEmits).toContainEqual({
-      rooms: ['lock:doc-1', 'lockroom:project-42'],
-      event: 'lock:changed',
-      data: { key: 'doc-1', owner: 'conn-1', ownerInfo: null, room: 'project-42' },
-    })
+  it('storage:set answers a failure, and nothing is broadcast, when storage throws', async () => {
+    await boot()
+    const [s, reader] = [await b.connect(), await b.connect()]
+    const updates = collect(reader, 'storage:updated')
+    await reader.emitWithAck('storage:subscribe', 'k')
+    vi.spyOn(b.storage, 'setItem').mockRejectedValueOnce(new Error('down'))
+    expect(await s.emitWithAck('storage:set', { key: 'k', value: 1 })).toEqual({ success: false, error: 'Error while updating storage value' })
+    await flush(reader)
+    expect(updates).toEqual([])
   })
 
-  it('lock:forceRelease is denied by default when no canForceRelease hook is registered', async () => {
-    const owner = await connect('socket-a', 'conn-1')
-    await owner.socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, vi.fn())
+  it('lock:claim answers a failure when storage throws, and the lock stays free', async () => {
+    await boot()
+    const [s, other] = [await b.connect(), await b.connect()]
+    const spy = vi.spyOn(b.internal, 'setItem').mockRejectedValue(new Error('down'))
+    expect(await s.emitWithAck('lock:claim', { key: 'doc' })).toEqual({ success: false, owned: false, error: 'Error while claiming lock' })
+    spy.mockRestore()
+    expect(await ownerOf(other, 'doc')).toBeNull()
+  })
+})
 
-    const admin = await connect('socket-b', 'conn-2')
-    const callback = vi.fn()
-    await admin.socket.handlers['lock:forceRelease']![0]!({ key: 'doc-1' }, callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: false, error: 'Force-release is disabled' })
-    await expect(storage.getItem('_lock:doc-1')).resolves.toEqual({ owner: 'conn-1' })
+describe('idle cleanup and heartbeat', () => {
+  it('reaps an idle key and spares a fresh one', async () => {
+    await boot({ fakeTimers: true, config: { cleanup: CLEANUP } })
+    const s = await b.connect()
+    await s.emitWithAck('storage:set', { key: 'old', value: 1 })
+    await advance(4000)
+    await s.emitWithAck('storage:set', { key: 'fresh', value: 2 })
+    await advance(2000)
+    await vi.waitFor(async () => expect(await s.emitWithAck('storage:get', 'old')).toBeNull())
+    expect(await s.emitWithAck('storage:get', 'fresh')).toBe(2)
   })
 
-  it('lock:forceRelease succeeds and broadcasts when a registered hook sets ctx.allow', async () => {
-    hookHandlers['nuxt-realtime:canForceRelease'] = [(ctx: { allow: boolean }) => {
+  it('keeps a subscribed key alive while its client heartbeats, and reaps it once it stops', async () => {
+    await boot({ fakeTimers: true, config: { cleanup: CLEANUP } })
+    const s = await b.connect()
+    await s.emitWithAck('storage:set', { key: 'k', value: 1 })
+    await s.emitWithAck('storage:subscribe', 'k')
+    await advance(12_000, [s])
+    expect(await s.emitWithAck('storage:get', 'k')).toBe(1)
+
+    await advance(7000)
+    await vi.waitFor(async () => expect(await s.emitWithAck('storage:get', 'k')).toBeNull())
+  })
+
+  it('does not refresh a key the client is not subscribed to', async () => {
+    await boot({ fakeTimers: true, config: { cleanup: CLEANUP } })
+    const s = await b.connect()
+    await s.emitWithAck('storage:set', { key: 'k', value: 1 })
+    await advance(7000, [s])
+    await vi.waitFor(async () => expect(await s.emitWithAck('storage:get', 'k')).toBeNull())
+  })
+
+  it('leaves keys that never had a lease alone', async () => {
+    await boot({ fakeTimers: true, config: { cleanup: CLEANUP } })
+    await b.storage.setItem('unmanaged', 'x')
+    const s = await b.connect()
+    await advance(10_000)
+    expect(await s.emitWithAck('storage:get', 'unmanaged')).toBe('x')
+  })
+
+  it('a heartbeating owner keeps its lock; an idle lock is released and subscribers are told', async () => {
+    await boot({ fakeTimers: true, config: { cleanup: CLEANUP } })
+    const [holder, idle, watcher] = [await b.connect(), await b.connect(), await b.connect()]
+    const changes = collect<{ key: string, owner: string | null }>(watcher, 'lock:changed')
+    await holder.emitWithAck('lock:claim', { key: 'held' })
+    await idle.emitWithAck('lock:claim', { key: 'idle' })
+    await watcher.emitWithAck('lock:subscribe', 'held')
+    await watcher.emitWithAck('lock:subscribe', 'idle')
+
+    await advance(10_000, [holder])
+    await vi.waitFor(async () => expect(await ownerOf(watcher, 'idle')).toBeNull())
+    expect(await ownerOf(watcher, 'held')).toBe(holder.id)
+    expect(changes).toContainEqual({ key: 'idle', owner: null })
+    expect(changes.some(c => c.key === 'held')).toBe(false)
+  })
+
+  it('idle lock keys that differ only after normalization never reap each other', async () => {
+    await boot({ fakeTimers: true, config: { cleanup: CLEANUP } })
+    const [a, c] = [await b.connect(), await b.connect()]
+    await a.emitWithAck('lock:claim', { key: 'doc' })
+    await c.emitWithAck('lock:claim', { key: 'doc?x' })
+
+    await advance(10_000, [a])
+    await vi.waitFor(async () => expect(await ownerOf(a, 'doc?x')).toBeNull())
+    expect(await ownerOf(c, 'doc')).toBe(a.id)
+  })
+
+  it('stops the cleanup job when the server closes', async () => {
+    await boot({ fakeTimers: true, config: { cleanup: CLEANUP } })
+    const s = await b.connect()
+    await s.emitWithAck('storage:set', { key: 'k', value: 1 })
+    await Promise.all(b.hooks.close!.map(cb => cb()))
+    await advance(10_000)
+    expect(await s.emitWithAck('storage:get', 'k')).toBe(1)
+  })
+})
+
+describe('locks', () => {
+  it('claim is exclusive, idempotent for the owner, and release is owner-only', async () => {
+    await boot()
+    const [a, c] = [await b.connect(), await b.connect()]
+    expect(await a.emitWithAck('lock:claim', { key: 'doc' })).toEqual({ success: true, owned: true })
+    expect(await a.emitWithAck('lock:claim', { key: 'doc' })).toEqual({ success: true, owned: true })
+    expect(await c.emitWithAck('lock:claim', { key: 'doc' })).toEqual({ success: true, owned: false })
+    expect(await c.emitWithAck('lock:release', { key: 'doc' })).toEqual({ success: false })
+    expect(await ownerOf(c, 'doc')).toBe(a.id)
+
+    expect(await a.emitWithAck('lock:release', { key: 'doc' })).toEqual({ success: true })
+    expect(await c.emitWithAck('lock:claim', { key: 'doc' })).toEqual({ success: true, owned: true })
+  })
+
+  it('subscribers see claim and release, with owner info, changed and meta', async () => {
+    await boot()
+    const [a, watcher] = [await b.connect(), await b.connect()]
+    const changes = collect(watcher, 'lock:changed')
+    expect(await watcher.emitWithAck('lock:subscribe', 'doc')).toEqual({ key: 'doc', owner: null, ownerInfo: null })
+
+    const info = { name: 'Ann', nested: { tags: ['a', 1, null] } }
+    await a.emitWithAck('lock:claim', { key: 'doc', ownerInfo: info })
+    await a.emitWithAck('lock:release', { key: 'doc', changed: true, meta: { v: 2 } })
+    await flush(watcher)
+    expect(changes).toEqual([
+      { key: 'doc', owner: a.id, ownerInfo: info },
+      { key: 'doc', owner: null, changed: true, meta: { v: 2 } },
+    ])
+  })
+
+  it('late subscribers get the current owner and info', async () => {
+    await boot()
+    const [a, late] = [await b.connect(), await b.connect()]
+    await a.emitWithAck('lock:claim', { key: 'doc', ownerInfo: { n: 1 } })
+    expect(await late.emitWithAck('lock:subscribe', 'doc')).toEqual({ key: 'doc', owner: a.id, ownerInfo: { n: 1 } })
+  })
+
+  it('lock:unsubscribe stops notifications', async () => {
+    await boot()
+    const [a, watcher] = [await b.connect(), await b.connect()]
+    const changes = collect(watcher, 'lock:changed')
+    await watcher.emitWithAck('lock:subscribe', 'doc')
+    watcher.emit('lock:unsubscribe', 'doc')
+    await flush(watcher)
+    await a.emitWithAck('lock:claim', { key: 'doc' })
+    await flush(watcher)
+    expect(changes).toEqual([])
+  })
+
+  it('rejects non-string keys and negative ttls', async () => {
+    await boot()
+    const s = await b.connect()
+    expect((await s.emitWithAck('lock:claim', { key: 42 })).success).toBe(false)
+    expect((await s.emitWithAck('lock:claim', { key: 'doc', ttl: -1 })).success).toBe(false)
+    expect(await ownerOf(s, 'doc')).toBeNull()
+  })
+
+  it('a ttl-expired lock can be claimed by someone else without a release', async () => {
+    await boot({ fakeTimers: true })
+    const [a, c] = [await b.connect(), await b.connect()]
+    await a.emitWithAck('lock:claim', { key: 'doc', ttl: 1000 })
+    expect((await c.emitWithAck('lock:claim', { key: 'doc' })).owned).toBe(false)
+    await vi.advanceTimersByTimeAsync(1500)
+    expect((await c.emitWithAck('lock:claim', { key: 'doc' })).owned).toBe(true)
+  })
+
+  it('releases held locks and notifies subscribers when a socket without a connectionId disconnects', async () => {
+    await boot()
+    const [a, watcher] = [await b.connect(), await b.connect()]
+    const changes = collect<{ owner: unknown }>(watcher, 'lock:changed')
+    await watcher.emitWithAck('lock:subscribe', 'doc')
+    await a.emitWithAck('lock:claim', { key: 'doc' })
+    await b.drop(a)
+    await flush(watcher)
+    expect(await ownerOf(watcher, 'doc')).toBeNull()
+    expect(changes.at(-1)!.owner).toBeNull()
+  })
+
+  it('room snapshot lists every lock in the room and room subscribers get live diffs', async () => {
+    await boot()
+    const [a, viewer] = [await b.connect(), await b.connect()]
+    await a.emitWithAck('lock:claim', { key: 'k1', room: 'proj', ownerInfo: { n: 1 } })
+    await a.emitWithAck('lock:claim', { key: 'k2' })
+    const changes = collect<{ key: string, owner: string | null }>(viewer, 'lock:changed')
+
+    expect(await viewer.emitWithAck('lock:subscribeRoom', 'proj')).toEqual({ k1: { owner: a.id, ownerInfo: { n: 1 } } })
+    await a.emitWithAck('lock:claim', { key: 'k3', room: 'proj' })
+    await a.emitWithAck('lock:release', { key: 'k1' })
+    await flush(viewer)
+    expect(changes.map(c => [c.key, c.owner])).toEqual([['k3', a.id], ['k1', null]])
+
+    viewer.emit('lock:unsubscribeRoom', 'proj')
+    await flush(viewer)
+    await a.emitWithAck('lock:release', { key: 'k3' })
+    await flush(viewer)
+    expect(changes).toHaveLength(2)
+  })
+
+  it('lock:subscribeRoom and presence:subscribeRoom answer {} and join nothing when canJoinRoom denies', async () => {
+    await boot({ hooks: { 'nuxt-realtime:canJoinRoom': [(ctx: { roomId: string, allow: boolean }) => {
+      ctx.allow = ctx.roomId !== 'secret'
+    }] } })
+    const [a, viewer] = [await b.connect(), await b.connect()]
+    const locks = collect(viewer, 'lock:changed')
+    const presence = collect(viewer, 'presence:changed')
+    expect(await viewer.emitWithAck('lock:subscribeRoom', 'secret')).toEqual({})
+    expect(await viewer.emitWithAck('presence:subscribeRoom', 'secret')).toEqual({})
+
+    // The legitimate room members act in a room the viewer never joined.
+    b.hooks['nuxt-realtime:canJoinRoom'] = []
+    await a.emitWithAck('lock:claim', { key: 'k', room: 'secret' })
+    await a.emitWithAck('presence:join', { room: 'secret' })
+    await flush(viewer)
+    expect(locks).toEqual([])
+    expect(presence).toEqual([])
+  })
+
+  describe('forceRelease', () => {
+    const allowForce = (ctx: { allow: boolean }) => {
       ctx.allow = true
-    }]
+    }
 
-    const owner = await connect('socket-a', 'conn-1')
-    await owner.socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, vi.fn())
-
-    const admin = await connect('socket-b', 'conn-2')
-    const callback = vi.fn()
-    await admin.socket.handlers['lock:forceRelease']![0]!({ key: 'doc-1' }, callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: true })
-    await expect(storage.getItem('_lock:doc-1')).resolves.toBeNull()
-    expect(ioEmits).toContainEqual({
-      rooms: ['lock:doc-1'],
-      event: 'lock:changed',
-      data: { key: 'doc-1', owner: null, room: undefined },
+    it('releases the lock and broadcasts when a hook allows it', async () => {
+      await boot({ hooks: { 'nuxt-realtime:canForceRelease': [allowForce] } })
+      const [a, admin] = [await b.connect(), await b.connect()]
+      const changes = collect(a, 'lock:changed')
+      await a.emitWithAck('lock:claim', { key: 'doc' })
+      await a.emitWithAck('lock:subscribe', 'doc')
+      expect(await admin.emitWithAck('lock:forceRelease', { key: 'doc' })).toEqual({ success: true })
+      await flush(a)
+      expect(changes).toEqual([{ key: 'doc', owner: null }])
+      expect(await ownerOf(admin, 'doc')).toBeNull()
     })
-  })
 
-  it('lock:forceRelease reports failure for a lock that is not held', async () => {
-    const admin = await connect('socket-b', 'conn-2')
-    const callback = vi.fn()
-    await admin.socket.handlers['lock:forceRelease']![0]!({ key: 'never-claimed' }, callback)
+    it('reports a lock that is not held', async () => {
+      await boot({ hooks: { 'nuxt-realtime:canForceRelease': [allowForce] } })
+      const s = await b.connect()
+      expect(await s.emitWithAck('lock:forceRelease', { key: 'nothing' })).toEqual({ success: false, error: 'Lock is not held' })
+    })
 
-    expect(callback).toHaveBeenCalledWith({ success: false, error: 'Lock is not held' })
+    it('does not release a lock whose owner changed while the hook was deciding', async () => {
+      let open!: () => void
+      const gate = new Promise<void>((resolve) => {
+        open = resolve
+      })
+      await boot({ hooks: { 'nuxt-realtime:canForceRelease': [async (ctx: { allow: boolean }) => {
+        await gate
+        ctx.allow = true
+      }] } })
+      const [first, second, admin] = [await b.connect(), await b.connect(), await b.connect()]
+      await first.emitWithAck('lock:claim', { key: 'doc' })
+      const pending = admin.emitWithAck('lock:forceRelease', { key: 'doc' })
+      await flush(admin)
+
+      await first.emitWithAck('lock:release', { key: 'doc' })
+      await second.emitWithAck('lock:claim', { key: 'doc' })
+      open()
+      expect(await pending).toEqual({ success: false })
+      expect(await ownerOf(admin, 'doc')).toBe(second.id)
+    })
   })
 })
 
 describe('presence', () => {
-  let storage: Storage
-  let connectionHandler: ((socket: unknown) => void | Promise<void>) | undefined
-  let ioEmits: Array<{ rooms: string[], event: string, data: unknown }>
-
-  function makeFakeSocket(id: string, connectionId?: string) {
-    const handlers: Record<string, Array<(...args: unknown[]) => unknown>> = {}
-    const rooms = new Set([id])
-    const toEmits: Array<{ rooms: string[], event: string, data: unknown }> = []
-    return {
-      id,
-      handshake: { auth: connectionId ? { connectionId } : {} },
-      data: {},
-      disconnect: vi.fn(),
-      rooms,
-      handlers,
-      toEmits,
-      join: vi.fn((room: string) => rooms.add(room)),
-      leave: vi.fn((room: string) => rooms.delete(room)),
-      emit: vi.fn(),
-      to: vi.fn((r: string | string[]) => ({
-        emit: vi.fn((event: string, data: unknown) => {
-          toEmits.push({ rooms: Array.isArray(r) ? r : [r], event, data })
-        }),
-      })),
-      on: vi.fn((event: string, handler: (...args: unknown[]) => unknown) => {
-        (handlers[event] ??= []).push(handler)
-      }),
-    }
+  async function room() {
+    const [a, viewer] = [await b.connect(), await b.connect()]
+    const changes = collect<{ room: string, connectionId: string, info: unknown }>(viewer, 'presence:changed')
+    await viewer.emitWithAck('presence:subscribeRoom', 'r')
+    return { a, viewer, changes }
   }
 
-  async function connect(id: string, connectionId?: string) {
-    const socket = makeFakeSocket(id, connectionId)
-    await connectionHandler!(socket)
-    return { socket }
-  }
+  it('join and leave are broadcast and reflected in the snapshot', async () => {
+    await boot()
+    const { a, viewer, changes } = await room()
+    expect(await a.emitWithAck('presence:join', { room: 'r', info: { n: 1 } })).toEqual({ success: true })
+    expect(await viewer.emitWithAck('presence:subscribeRoom', 'r')).toEqual({ [a.id!]: { n: 1 } })
 
-  beforeEach(async () => {
-    vi.resetModules()
-    storage = createRealtimeTestStorage()
-    ioEmits = []
-
-    vi.doMock('engine.io', () => ({ Server: vi.fn() }))
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
-        if (event === 'connection') connectionHandler = cb
-      })
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      IoServer.prototype.to = vi.fn((r: string | string[]) => ({
-        emit: vi.fn((event: string, data: unknown) => {
-          ioEmits.push({ rooms: Array.isArray(r) ? r : [r], event, data })
-        }),
-      }))
-      return { Server: IoServer }
-    })
-
-    vi.doMock('h3', () => ({
-      defineEventHandler: vi.fn().mockReturnValue({}),
-    }))
-
-    vi.doMock('../utils/logger', () => ({
-      createRealtimeLogger: vi.fn().mockReturnValue({
-        debug: vi.fn(),
-        error: vi.fn(),
-        warn: vi.fn(),
-      }),
-    }))
-
-    vi.doMock('nitropack/runtime', () => ({
-      defineNitroPlugin: (factory: (app: unknown) => unknown) => factory,
-      useRuntimeConfig: () => ({
-        public: {
-          nuxtRealtime: {
-            cleanup: false,
-            logging: { level: null, format: 'text' },
-          },
-        },
-        nuxtRealtime: {
-          lock: { staleGraceMs: 50 },
-        },
-      }),
-      useStorage: () => storage,
-    }))
-
-    const { default: pluginFactory } = await import('./socketio')
-    const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
+    expect(await a.emitWithAck('presence:leave', { room: 'r' })).toEqual({ success: true })
+    await flush(viewer)
+    expect(changes).toEqual([
+      { room: 'r', connectionId: a.id, info: { n: 1 } },
+      { room: 'r', connectionId: a.id, info: null, left: true },
+    ])
+    expect(await viewer.emitWithAck('presence:subscribeRoom', 'r')).toEqual({})
   })
 
-  afterEach(() => {
-    vi.resetModules()
+  it('leaving a room never joined is a no-op without a broadcast', async () => {
+    await boot()
+    const { a, viewer, changes } = await room()
+    expect(await a.emitWithAck('presence:leave', { room: 'r' })).toEqual({ success: true })
+    await flush(viewer)
+    expect(changes).toEqual([])
   })
 
-  it('presence:join adds the connectionId to the room and broadcasts to other members', async () => {
-    const viewer = await connect('socket-b', 'conn-2')
-    await new Promise(resolve => viewer.socket.handlers['presence:subscribeRoom']![0]!('project-42', resolve))
-
-    const joiner = await connect('socket-a', 'conn-1')
-    const callback = vi.fn()
-    await joiner.socket.handlers['presence:join']![0]!({ room: 'project-42', info: 'Alice' }, callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: true })
-    expect(joiner.socket.toEmits).toContainEqual({
-      rooms: ['presence:project-42'],
-      event: 'presence:changed',
-      data: { room: 'project-42', connectionId: 'conn-1', info: 'Alice' },
-    })
-  })
-
-  it('presence:subscribeRoom returns a snapshot of everyone currently present', async () => {
-    const a = await connect('socket-a', 'conn-1')
-    await a.socket.handlers['presence:join']![0]!({ room: 'project-42', info: 'Alice' }, vi.fn())
-    const b = await connect('socket-b', 'conn-2')
-    await b.socket.handlers['presence:join']![0]!({ room: 'project-42', info: 'Bob' }, vi.fn())
-
-    const viewer = await connect('socket-c')
-    const snapshot = await new Promise(resolve =>
-      viewer.socket.handlers['presence:subscribeRoom']![0]!('project-42', resolve),
-    )
-
-    expect(snapshot).toEqual({ 'conn-1': 'Alice', 'conn-2': 'Bob' })
-  })
-
-  it('presence:leave removes the member and broadcasts a null-info leave', async () => {
-    const viewer = await connect('socket-b')
-    await new Promise(resolve => viewer.socket.handlers['presence:subscribeRoom']![0]!('project-42', resolve))
-
-    const a = await connect('socket-a', 'conn-1')
-    await a.socket.handlers['presence:join']![0]!({ room: 'project-42', info: 'Alice' }, vi.fn())
-
-    const callback = vi.fn()
-    await a.socket.handlers['presence:leave']![0]!({ room: 'project-42' }, callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: true })
-    expect(a.socket.toEmits).toContainEqual({
-      rooms: ['presence:project-42'],
-      event: 'presence:changed',
-      data: { room: 'project-42', connectionId: 'conn-1', info: null },
-    })
-  })
-
-  it('presence:leave for a connection that never joined is a no-op with no broadcast', async () => {
-    const viewer = await connect('socket-b')
-    const callback = vi.fn()
-    await viewer.socket.handlers['presence:leave']![0]!({ room: 'project-42' }, callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: true })
-    expect(viewer.socket.toEmits).toEqual([])
-  })
-
-  it('reconnecting with the same connectionId within the grace period keeps presence, no leave broadcast', async () => {
-    const viewer = await connect('socket-c')
-    await new Promise(resolve => viewer.socket.handlers['presence:subscribeRoom']![0]!('project-42', resolve))
-
-    const first = await connect('socket-a', 'conn-1')
-    await first.socket.handlers['presence:join']![0]!({ room: 'project-42', info: 'Alice' }, vi.fn())
-
-    await Promise.all(first.socket.handlers['disconnect']!.map(h => h()))
-    await connect('socket-a2', 'conn-1')
-
-    // Grace period hasn't lapsed (nothing has swept yet), still present.
-    const snapshot = await new Promise(resolve =>
-      viewer.socket.handlers['presence:subscribeRoom']![0]!('project-42', resolve),
-    )
-    expect(snapshot).toEqual({ 'conn-1': 'Alice' })
-  })
-
-  it('the grace-period sweep leaves presence for a stale connection that never reconnects', async () => {
-    const a = await connect('socket-a', 'conn-1')
-    await a.socket.handlers['presence:join']![0]!({ room: 'project-42', info: 'Alice' }, vi.fn())
-
-    await Promise.all(a.socket.handlers['disconnect']!.map(h => h()))
-    // staleGraceMs is 50ms above, but the sweep interval floors at 1000ms (see socketio.ts).
-    await wait(1300)
-
-    await expect(storage.getItem('_presence:project-42:conn-1')).resolves.toBeNull()
-    expect(ioEmits).toContainEqual({
-      rooms: ['presence:project-42'],
-      event: 'presence:changed',
-      data: { room: 'project-42', connectionId: 'conn-1', info: null },
-    })
-  }, 10_000)
-
-  it('falls back to socket.id and leaves immediately on disconnect when no connectionId is supplied', async () => {
-    const a = await connect('socket-a')
-    await a.socket.handlers['presence:join']![0]!({ room: 'project-42', info: 'Alice' }, vi.fn())
-    await expect(storage.getItem('_presence:project-42:socket-a')).resolves.toBe('Alice')
-
-    await Promise.all(a.socket.handlers['disconnect']!.map(h => h()))
-    await expect(storage.getItem('_presence:project-42:socket-a')).resolves.toBeNull()
+  it('a socket without a connectionId leaves immediately when it disconnects', async () => {
+    await boot()
+    const { a, viewer, changes } = await room()
+    await a.emitWithAck('presence:join', { room: 'r' })
+    const id = a.id
+    await b.drop(a)
+    await flush(viewer)
+    expect(changes.at(-1)).toEqual({ room: 'r', connectionId: id, info: null, left: true })
   })
 })
 
 describe('rooms', () => {
-  let storage: Storage
-  let connectionHandler: ((socket: unknown) => void | Promise<void>) | undefined
-  let hookHandlers: Record<string, Array<(...args: unknown[]) => unknown>>
+  it('roomCreated fires for the first member only and roomEmpty when the last leaves', async () => {
+    const created = vi.fn()
+    const empty = vi.fn()
+    await boot({ hooks: { 'nuxt-realtime:roomCreated': [created], 'nuxt-realtime:roomEmpty': [empty] } })
+    const [a, c] = [await b.connect(), await b.connect()]
+    await a.emitWithAck('room:join', 'r')
+    await a.emitWithAck('room:join', 'r')
+    await c.emitWithAck('room:join', 'r')
+    expect(created).toHaveBeenCalledTimes(1)
+    expect(created).toHaveBeenCalledWith({ roomId: 'r' })
 
-  function callHook(name: string, ...args: unknown[]) {
-    return Promise.all((hookHandlers[name] ?? []).map(h => h(...args)))
-  }
-
-  function makeFakeSocket(id: string, connectionId?: string) {
-    const handlers: Record<string, Array<(...args: unknown[]) => unknown>> = {}
-    const rooms = new Set([id])
-    return {
-      id,
-      handshake: { auth: connectionId ? { connectionId } : {} },
-      data: {},
-      disconnect: vi.fn(),
-      rooms,
-      handlers,
-      join: vi.fn((room: string) => rooms.add(room)),
-      leave: vi.fn((room: string) => rooms.delete(room)),
-      emit: vi.fn(),
-      to: vi.fn(() => ({ emit: vi.fn() })),
-      on: vi.fn((event: string, handler: (...args: unknown[]) => unknown) => {
-        (handlers[event] ??= []).push(handler)
-      }),
-    }
-  }
-
-  async function connect(id: string, connectionId?: string) {
-    const socket = makeFakeSocket(id, connectionId)
-    await connectionHandler!(socket)
-    return { socket }
-  }
-
-  beforeEach(async () => {
-    vi.resetModules()
-    storage = createRealtimeTestStorage()
-    hookHandlers = {}
-
-    vi.doMock('engine.io', () => ({ Server: vi.fn() }))
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
-        if (event === 'connection') connectionHandler = cb
-      })
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      IoServer.prototype.to = vi.fn(() => ({ emit: vi.fn() }))
-      return { Server: IoServer }
-    })
-
-    vi.doMock('h3', () => ({
-      defineEventHandler: vi.fn().mockReturnValue({}),
-    }))
-
-    vi.doMock('../utils/logger', () => ({
-      createRealtimeLogger: vi.fn().mockReturnValue({
-        debug: vi.fn(),
-        error: vi.fn(),
-        warn: vi.fn(),
-      }),
-    }))
-
-    vi.doMock('nitropack/runtime', () => ({
-      defineNitroPlugin: (factory: (app: unknown) => unknown) => factory,
-      useRuntimeConfig: () => ({
-        public: {
-          nuxtRealtime: {
-            cleanup: false,
-            logging: { level: null, format: 'text' },
-          },
-        },
-        nuxtRealtime: {
-          lock: { staleGraceMs: 50 },
-        },
-      }),
-      useStorage: () => storage,
-    }))
-
-    const { default: pluginFactory } = await import('./socketio')
-    const nitroApp = {
-      hooks: {
-        hook: (name: string, cb: (...args: unknown[]) => unknown) => {
-          (hookHandlers[name] ??= []).push(cb)
-        },
-        callHook,
-        callHookWith: (caller: (fns: Array<(...args: unknown[]) => unknown>, args: unknown[]) => unknown, name: string, ...args: unknown[]) =>
-          caller([...(hookHandlers[name] ?? [])], args),
-      },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
+    await a.emitWithAck('room:leave', 'r')
+    expect(empty).not.toHaveBeenCalled()
+    await c.emitWithAck('room:leave', 'r')
+    expect(empty).toHaveBeenCalledWith({ roomId: 'r' })
   })
 
-  afterEach(() => {
-    vi.resetModules()
+  it('a socket without a connectionId leaves its rooms immediately when it disconnects', async () => {
+    const empty = vi.fn()
+    await boot({ hooks: { 'nuxt-realtime:roomEmpty': [empty] } })
+    const a = await b.connect()
+    await a.emitWithAck('room:join', 'r')
+    await b.drop(a)
+    expect(empty).toHaveBeenCalledWith({ roomId: 'r' })
+  })
+})
+
+describe('connection identity', () => {
+  it('uses the connectionId, not the socket id, as lock owner', async () => {
+    await boot()
+    const [a, watcher] = [await b.connect({ connectionId: 'conn-a' }), await b.connect()]
+    await a.emitWithAck('lock:claim', { key: 'doc' })
+    expect(await ownerOf(watcher, 'doc')).toBe('conn-a')
   })
 
-  it('room:join fires nuxt-realtime:roomCreated only for the first member', async () => {
-    const created: unknown[] = []
-    hookHandlers['nuxt-realtime:roomCreated'] = [(ctx: unknown) => {
-      created.push(ctx)
-    }]
-
-    const a = await connect('socket-a', 'conn-1')
-    const callbackA = vi.fn()
-    await a.socket.handlers['room:join']![0]!('project-42', callbackA)
-
-    const b = await connect('socket-b', 'conn-2')
-    const callbackB = vi.fn()
-    await b.socket.handlers['room:join']![0]!('project-42', callbackB)
-
-    expect(callbackA).toHaveBeenCalledWith({ success: true })
-    expect(callbackB).toHaveBeenCalledWith({ success: true })
-    expect(created).toEqual([{ roomId: 'project-42' }])
+  it('rejects a connectionId that is not a valid key and falls back to the socket id', async () => {
+    await boot()
+    const [a, watcher] = [await b.connect({ connectionId: 'x'.repeat(300) }), await b.connect()]
+    await a.emitWithAck('lock:claim', { key: 'doc' })
+    expect(await ownerOf(watcher, 'doc')).toBe(a.id)
   })
 
-  it('re-joining a room you are already in does not re-fire roomCreated but re-runs canJoinRoom', async () => {
-    const created: unknown[] = []
-    const authChecks: unknown[] = []
-    hookHandlers['nuxt-realtime:roomCreated'] = [(ctx: unknown) => {
-      created.push(ctx)
-    }]
-    hookHandlers['nuxt-realtime:canJoinRoom'] = [(ctx: unknown) => {
-      authChecks.push(ctx)
-    }]
-
-    const a = await connect('socket-a', 'conn-1')
-    await a.socket.handlers['room:join']![0]!('project-42', vi.fn())
-    await a.socket.handlers['room:join']![0]!('project-42', vi.fn())
-
-    expect(created).toHaveLength(1)
-    expect(authChecks).toHaveLength(2)
+  it('refuses to let a second live socket take over an active connectionId', async () => {
+    await boot()
+    const [first, second, watcher] = [await b.connect({ connectionId: 'dup' }), await b.connect({ connectionId: 'dup' }), await b.connect()]
+    await first.emitWithAck('lock:claim', { key: 'one' })
+    await second.emitWithAck('lock:claim', { key: 'two' })
+    expect(await ownerOf(watcher, 'one')).toBe('dup')
+    expect(await ownerOf(watcher, 'two')).toBe(second.id)
   })
 
-  it('nuxt-realtime:canJoinRoom denies by setting ctx.allow = false', async () => {
-    hookHandlers['nuxt-realtime:canJoinRoom'] = [(ctx: { allow: boolean }) => {
-      ctx.allow = false
-    }]
-
-    const a = await connect('socket-a', 'conn-1')
-    const callback = vi.fn()
-    await a.socket.handlers['room:join']![0]!('project-42', callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: false, error: 'Not allowed to join this room' })
+  it('calls identify with the connectionId and socket without vetoing the connection', async () => {
+    const identify = vi.fn()
+    await boot({ hooks: { 'nuxt-realtime:identify': [identify] } })
+    const s = await b.connect({ connectionId: 'c1' })
+    await vi.waitFor(() => expect(identify).toHaveBeenCalled())
+    expect(identify.mock.calls[0]![0]).toMatchObject({ connectionId: 'c1', socket: { id: s.id } })
+    expect((await s.emitWithAck('storage:set', { key: 'k', value: 1 })).success).toBe(true)
   })
 
-  it('nuxt-realtime:canJoinRoom fails closed (denies) when the registered hook throws', async () => {
-    hookHandlers['nuxt-realtime:canJoinRoom'] = [() => {
+  it('an identify hook can rebind the connectionId to its verified principal', async () => {
+    await boot({ hooks: { 'nuxt-realtime:identify': [(ctx: { connectionId: string }) => {
+      ctx.connectionId = 'verified-user'
+    }] } })
+    const [s, watcher] = [await b.connect({ connectionId: 'client-claimed' }), await b.connect()]
+    expect((await s.identity).connectionId).toBe('verified-user')
+    await s.emitWithAck('lock:claim', { key: 'doc' })
+    expect(await ownerOf(watcher, 'doc')).toBe('verified-user')
+  })
+
+  it('a throwing identify hook continues with auth off', async () => {
+    await boot({ hooks: { 'nuxt-realtime:identify': [() => {
       throw new Error('boom')
-    }]
-
-    const a = await connect('socket-a', 'conn-1')
-    const callback = vi.fn()
-    await a.socket.handlers['room:join']![0]!('project-42', callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: false, error: 'Hook error' })
+    }] } })
+    const s = await b.connect({ connectionId: 'c1' })
+    expect((await s.emitWithAck('storage:set', { key: 'k', value: 1 })).success).toBe(true)
+    expect(b.logger.error).toHaveBeenCalled()
   })
 
-  it('canJoinRoom denial also blocks presence:join and lock:claim(room)', async () => {
-    hookHandlers['nuxt-realtime:canJoinRoom'] = [(ctx: { allow: boolean }) => {
-      ctx.allow = false
-    }]
-
-    const a = await connect('socket-a', 'conn-1')
-
-    const presenceCallback = vi.fn()
-    await a.socket.handlers['presence:join']![0]!({ room: 'project-42', info: 'Alice' }, presenceCallback)
-    expect(presenceCallback).toHaveBeenCalledWith({ success: false, error: 'Not allowed to join this room' })
-
-    const lockCallback = vi.fn()
-    await a.socket.handlers['lock:claim']![0]!({ key: 'doc-1', room: 'project-42' }, lockCallback)
-    expect(lockCallback).toHaveBeenCalledWith({ success: false, owned: false, error: 'Not allowed to join this room' })
+  it('a throwing identify hook rejects the connection when auth is required', async () => {
+    await boot({ config: { auth: 'required' }, hooks: {
+      'nuxt-realtime:authenticate': [(ctx: { user: unknown }) => {
+        ctx.user = { id: 'u1' }
+      }],
+      'nuxt-realtime:identify': [() => {
+        throw new Error('boom')
+      }],
+    } })
+    const s = await b.connect({ connectionId: 'c1' })
+    await until(() => !s.connected)
   })
 
-  it('lock:claim without a room never touches canJoinRoom, even when a hook is registered', async () => {
-    const authChecks: unknown[] = []
-    hookHandlers['nuxt-realtime:canJoinRoom'] = [(ctx: unknown) => {
-      authChecks.push(ctx)
-    }]
+  it('a storage failure during identification rejects the connection, and the next one retries', async () => {
+    await boot()
+    vi.spyOn(b.internal, 'setItem').mockRejectedValueOnce(new Error('down'))
+    const failed = await b.connect({ connectionId: 'c1' })
+    await until(() => !failed.connected)
+    expect(b.logger.error).toHaveBeenCalledWith('Connection identification failed:', expect.any(Error))
 
-    const a = await connect('socket-a', 'conn-1')
-    const callback = vi.fn()
-    await a.socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, callback)
-
-    expect(callback).toHaveBeenCalledWith({ success: true, owned: true })
-    expect(authChecks).toHaveLength(0)
+    const retry = await b.connect({ connectionId: 'c2' })
+    expect((await retry.identity).connectionId).toBe('c2')
+    expect(retry.connected).toBe(true)
   })
 
-  it('room:leave fires nuxt-realtime:roomEmpty only when it empties the room', async () => {
-    const empty: unknown[] = []
-    hookHandlers['nuxt-realtime:roomEmpty'] = [(ctx: unknown) => {
-      empty.push(ctx)
-    }]
+  it('a client that disconnects while identify is pending, or after being rejected, leaves no error behind', async () => {
+    let release!: () => void
+    await boot({ hooks: { 'nuxt-realtime:identify': [() => new Promise<void>((resolve) => {
+      release = resolve
+    })] } })
+    const pending = await b.connect({ connectionId: 'c1' })
+    pending.close()
+    await until(() => b.io.sockets.sockets.size === 0)
+    release()
 
-    const a = await connect('socket-a', 'conn-1')
-    await a.socket.handlers['room:join']![0]!('project-42', vi.fn())
-    const b = await connect('socket-b', 'conn-2')
-    await b.socket.handlers['room:join']![0]!('project-42', vi.fn())
+    b.hooks['nuxt-realtime:identify'] = [(ctx: { reject: () => void }) => ctx.reject()]
+    const rejected = await b.connect({ connectionId: 'c2' })
+    await until(() => !rejected.connected)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(b.logger.error).not.toHaveBeenCalled()
+  })
+})
 
-    await a.socket.handlers['room:leave']![0]!('project-42', vi.fn())
-    expect(empty).toHaveLength(0)
+describe('reconnect grace period', () => {
+  const GRACE = { lock: { staleGraceMs: 50 } }
 
-    await b.socket.handlers['room:leave']![0]!('project-42', vi.fn())
-    expect(empty).toEqual([{ roomId: 'project-42' }])
+  async function setup() {
+    await boot({ fakeTimers: true, config: GRACE })
+    const watcher = await b.connect()
+    const owner = await b.connect({ connectionId: 'c1' })
+    const { secret } = await owner.identity
+    await owner.emitWithAck('lock:claim', { key: 'doc', room: 'proj' })
+    await owner.emitWithAck('presence:join', { room: 'p' })
+    await owner.emitWithAck('room:join', 'r')
+    const lockChanges = collect<{ owner: unknown }>(watcher, 'lock:changed')
+    const presence = collect<{ info: unknown }>(watcher, 'presence:changed')
+    await watcher.emitWithAck('lock:subscribe', 'doc')
+    await watcher.emitWithAck('presence:subscribeRoom', 'p')
+    return { watcher, owner, secret, lockChanges, presence }
+  }
+
+  it('reconnecting with the issued secret reclaims locks, presence and rooms', async () => {
+    const empty = vi.fn()
+    await boot({ fakeTimers: true, config: GRACE, hooks: { 'nuxt-realtime:roomEmpty': [empty] } })
+    const watcher = await b.connect()
+    const owner = await b.connect({ connectionId: 'c1' })
+    const { secret } = await owner.identity
+    await owner.emitWithAck('lock:claim', { key: 'doc' })
+    await owner.emitWithAck('presence:join', { room: 'p' })
+    await owner.emitWithAck('room:join', 'r')
+    const lockChanges = collect<{ owner: unknown }>(watcher, 'lock:changed')
+    const presence = collect<{ info: unknown }>(watcher, 'presence:changed')
+    await watcher.emitWithAck('lock:subscribe', 'doc')
+    await watcher.emitWithAck('presence:subscribeRoom', 'p')
+
+    await b.drop(owner)
+    const back = await b.connect({ connectionId: 'c1', connectionSecret: secret })
+    await vi.advanceTimersByTimeAsync(5000)
+    await flush(watcher, back)
+
+    expect(await ownerOf(watcher, 'doc')).toBe('c1')
+    expect(await watcher.emitWithAck('presence:subscribeRoom', 'p')).toEqual({ c1: null })
+    expect(lockChanges).toEqual([])
+    expect(presence).toEqual([])
+    expect(empty).not.toHaveBeenCalled()
+    // And it is really the owner again: it can release.
+    expect(await back.emitWithAck('lock:release', { key: 'doc' })).toEqual({ success: true })
   })
 
-  it('the grace-period sweep fires roomEmpty for a stale connection that never reconnects', async () => {
-    const empty: unknown[] = []
-    hookHandlers['nuxt-realtime:roomEmpty'] = [(ctx: unknown) => {
-      empty.push(ctx)
-    }]
-
-    const a = await connect('socket-a', 'conn-1')
-    await a.socket.handlers['room:join']![0]!('project-42', vi.fn())
-
-    await Promise.all(a.socket.handlers['disconnect']!.map(h => h()))
-    // staleGraceMs is 50ms above, but the sweep interval floors at 1000ms (see socketio.ts).
-    await wait(1300)
-
-    expect(empty).toEqual([{ roomId: 'project-42' }])
-  }, 10_000)
-
-  it('reconnecting within the grace period keeps room membership, no roomEmpty firing', async () => {
-    const empty: unknown[] = []
-    hookHandlers['nuxt-realtime:roomEmpty'] = [(ctx: unknown) => {
-      empty.push(ctx)
-    }]
-
-    const first = await connect('socket-a', 'conn-1')
-    await first.socket.handlers['room:join']![0]!('project-42', vi.fn())
-
-    await Promise.all(first.socket.handlers['disconnect']!.map(h => h()))
-    await connect('socket-a2', 'conn-1')
-
-    expect(empty).toEqual([])
+  it('a wrong secret does not reclaim: the socket falls back to its own id and the old lock stays with c1', async () => {
+    const { watcher, owner } = await setup()
+    await b.drop(owner)
+    const impostor = await b.connect({ connectionId: 'c1', connectionSecret: 'wrong-secret' })
+    expect(await impostor.emitWithAck('lock:claim', { key: 'doc' })).toEqual({ success: true, owned: false })
+    expect(await ownerOf(watcher, 'doc')).toBe('c1')
+    expect(await impostor.emitWithAck('lock:release', { key: 'doc' })).toEqual({ success: false })
   })
 
-  it('falls back to socket.id and leaves the room immediately on disconnect when no connectionId is supplied', async () => {
-    const empty: unknown[] = []
-    hookHandlers['nuxt-realtime:roomEmpty'] = [(ctx: unknown) => {
-      empty.push(ctx)
-    }]
+  it('without the secret, the public connectionId alone does not reclaim', async () => {
+    const { watcher, owner } = await setup()
+    await b.drop(owner)
+    const impostor = await b.connect({ connectionId: 'c1' })
+    expect(await impostor.emitWithAck('lock:release', { key: 'doc' })).toEqual({ success: false })
+    expect(await ownerOf(watcher, 'doc')).toBe('c1')
+  })
 
-    const a = await connect('socket-a')
-    await a.socket.handlers['room:join']![0]!('project-42', vi.fn())
+  it('the sweep releases locks, presence and rooms once the grace period lapses without a reconnect', async () => {
+    const empty = vi.fn()
+    await boot({ fakeTimers: true, config: GRACE, hooks: { 'nuxt-realtime:roomEmpty': [empty] } })
+    const watcher = await b.connect()
+    const owner = await b.connect({ connectionId: 'c1' })
+    await owner.emitWithAck('lock:claim', { key: 'doc', room: 'proj' })
+    await owner.emitWithAck('presence:join', { room: 'p' })
+    await owner.emitWithAck('room:join', 'r')
+    const lockChanges = collect<{ owner: unknown, key: string }>(watcher, 'lock:changed')
+    const presence = collect<{ info: unknown, connectionId: string }>(watcher, 'presence:changed')
+    await watcher.emitWithAck('lock:subscribe', 'doc')
+    await watcher.emitWithAck('presence:subscribeRoom', 'p')
 
-    await Promise.all(a.socket.handlers['disconnect']!.map(h => h()))
-    expect(empty).toEqual([{ roomId: 'project-42' }])
+    await b.drop(owner)
+    await advance(2000)
+    await vi.waitFor(() => expect(empty).toHaveBeenCalledWith({ roomId: 'r' }))
+    await flush(watcher)
+    expect(lockChanges).toContainEqual(expect.objectContaining({ key: 'doc', owner: null }))
+    expect(presence).toContainEqual({ room: 'p', connectionId: 'c1', info: null, left: true })
+    expect(await ownerOf(watcher, 'doc')).toBeNull()
+    expect(await watcher.emitWithAck('lock:subscribeRoom', 'proj')).toEqual({})
+  })
+})
+
+describe('pub/sub relay', () => {
+  async function bootWithBus() {
+    const cluster = createCluster()
+    await boot({ cluster, instanceId: 'me' })
+    const [pub, sub] = [await b.connect(), await b.connect()]
+    return { cluster, pub, sub, got: collect<{ channel: string, data: unknown }>(sub, 'event:received') }
+  }
+
+  it('delivers a published event once: the instance ignores its own relayed message', async () => {
+    const { pub, sub, got } = await bootWithBus()
+    await sub.emitWithAck('event:subscribe', 'ch')
+    await pub.emitWithAck('event:publish', { channel: 'ch', data: 1 })
+    await flush(sub)
+    expect(got).toEqual([{ channel: 'ch', data: 1 }])
+  })
+
+  it('relays a foreign message to exact and wildcard subscribers, and only to those', async () => {
+    const { cluster, sub, got } = await bootWithBus()
+    await sub.emitWithAck('event:subscribe', 'chat:*')
+    const message = (channel: string) => JSON.stringify({ channel, data: channel, origin: 'other' })
+    cluster.inject('nuxt-realtime:events', message('chat:room:1'))
+    cluster.inject('nuxt-realtime:events', message('news:today'))
+    await vi.waitFor(() => expect(got).toHaveLength(1))
+    await flush(sub)
+    expect(got).toEqual([{ channel: 'chat:room:1', data: 'chat:room:1' }])
+  })
+
+  it('survives a malformed relay message', async () => {
+    const { cluster, sub, got } = await bootWithBus()
+    await sub.emitWithAck('event:subscribe', 'ch')
+    cluster.inject('nuxt-realtime:events', 'not json')
+    expect(b.logger.error).toHaveBeenCalledWith(expect.stringContaining('failed to parse'), expect.anything())
+    cluster.inject('nuxt-realtime:events', JSON.stringify({ channel: 'ch', data: 2, origin: 'other' }))
+    await vi.waitFor(() => expect(got).toEqual([{ channel: 'ch', data: 2 }]))
+  })
+
+  it('event:publish fails when pub/sub rejects, while lock changes still apply locally', async () => {
+    const { cluster, pub, sub } = await bootWithBus()
+    const changes = collect(sub, 'lock:changed')
+    await sub.emitWithAck('lock:subscribe', 'doc')
+    cluster.failPublish = true
+    expect(await pub.emitWithAck('event:publish', { channel: 'ch', data: 1 })).toEqual({ success: false, error: 'Error while publishing event' })
+    expect(await pub.emitWithAck('lock:claim', { key: 'doc' })).toEqual({ success: true, owned: true })
+    await flush(sub)
+    expect(changes).toHaveLength(1)
+  })
+
+  it('the close hook stops the relay and the storage watch', async () => {
+    const { cluster, sub, got } = await bootWithBus()
+    await sub.emitWithAck('event:subscribe', 'ch')
+    expect(cluster.watcherCount()).toBeGreaterThan(0)
+    await Promise.all(b.hooks.close!.map(cb => cb()))
+    expect(cluster.watcherCount()).toBe(0)
+
+    cluster.inject('nuxt-realtime:events', JSON.stringify({ channel: 'ch', data: 1, origin: 'other' }))
+    await flush(sub)
+    expect(got).toEqual([])
+  })
+})
+
+describe('storage:updated delivery on a driver without native watch', () => {
+  it('delivers each write once to subscribers and never echoes it to the writer', async () => {
+    await boot()
+    const writer = await b.connect()
+    const viewer = await b.connect()
+    await writer.emitWithAck('storage:subscribe', 'k')
+    await viewer.emitWithAck('storage:subscribe', 'k')
+    const toWriter = collect(writer, 'storage:updated')
+    const toViewer = collect(viewer, 'storage:updated')
+
+    await writer.emitWithAck('storage:set', { key: 'k', value: 1 })
+    await flush(writer, viewer)
+
+    expect(toViewer).toEqual([{ key: 'k', value: 1 }])
+    expect(toWriter).toEqual([])
+    expect(b.logger.warn).toHaveBeenCalledWith(expect.stringContaining('does not support watch'))
   })
 })

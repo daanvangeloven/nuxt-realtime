@@ -63,9 +63,11 @@ export async function sweepConnections(deps: SweepDeps): Promise<void> {
     await registry.register(connectionId, conn.socketId, record?.info ?? conn.info, record?.secret ?? conn.secret, instanceId)
   }
 
+  const peers = new Set<string>()
   for (const connectionId of await registry.listIds()) {
     let record = await registry.lookup(connectionId)
     if (!record) continue
+    if (record.instanceId) peers.add(record.instanceId)
 
     if (record.staleAt === null && record.instanceId && record.instanceId !== instanceId
       && await isInstanceDead(internal, instanceId, record.instanceId, instanceTimeoutMs)) {
@@ -84,7 +86,7 @@ export async function sweepConnections(deps: SweepDeps): Promise<void> {
     const presenceRoomsHeld = await getPresenceRoomsForConnection(internal, connectionId)
     await Promise.all(presenceRoomsHeld.map(async (room) => {
       if (await leavePresence(internal, room, connectionId)) {
-        await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId, info: null })
+        await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId, info: null, left: true })
       }
     }))
 
@@ -99,5 +101,10 @@ export async function sweepConnections(deps: SweepDeps): Promise<void> {
     if (record && registry.isGraceExpired(record)) {
       await registry.remove(connectionId)
     }
+  }
+
+  // Forget peers with no records left, so `observed` does not grow with every instance ever seen.
+  for (const key of observed.keys()) {
+    if (key.startsWith(`${instanceId}>`) && !peers.has(key.slice(instanceId.length + 1))) observed.delete(key)
   }
 }

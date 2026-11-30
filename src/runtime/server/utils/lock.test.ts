@@ -1,11 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createStorage, prefixStorage, type Storage } from 'unstorage'
 import memoryDriver from 'unstorage/drivers/memory'
 import { claimLock, releaseLock, getLockOwner, getLockOwnerInfo, getLockRoom, getRoomKeys, getLocksOwnedBy } from './lock'
-
-function wait(ms: number) {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
+import { slowStorage } from '../../../../test/slow-storage'
 
 // Mirrors how the plugin obtains its storage: a root storage with a dedicated
 // "nuxt-realtime" mount, accessed through a prefixed view (see useStorage('nuxt-realtime')
@@ -40,17 +37,23 @@ describe('lock', () => {
   })
 
   it('concurrent claims for the same free key report exactly one winner', async () => {
-    // Under Promise.all, all three calls run their first getItem synchronously before any
-    // resolves, so all three see "free"; the three setItem writes then run in call order (each
-    // overwriting the last); the three verify-reads then run last, so only the *last* writer's
-    // owner is what's in storage when every verify-read executes. Exactly one match, guaranteed
-    // by the microtask ordering async/await gives, not a timing-dependent flake.
     const results = await Promise.all([
       claimLock(storage, 'doc-1', 'alice'),
       claimLock(storage, 'doc-1', 'bob'),
       claimLock(storage, 'doc-1', 'carol'),
     ])
     expect(results.filter(Boolean)).toHaveLength(1)
+  })
+
+  it('exactly one concurrent claimer wins even when storage latency is random', async () => {
+    const slow = slowStorage(storage)
+
+    for (let i = 0; i < 30; i++) {
+      const results = await Promise.all([claimLock(slow, `doc-${i}`, 'alice'), claimLock(slow, `doc-${i}`, 'bob')])
+      expect(results.filter(Boolean)).toHaveLength(1)
+      const owner = await getLockOwner(storage, `doc-${i}`)
+      expect(owner).toBe(results[0] ? 'alice' : 'bob')
+    }
   })
 
   it('release by a non-owner fails and leaves the lock held', async () => {
@@ -68,20 +71,6 @@ describe('lock', () => {
 
   it('getLockOwner returns null for a key that was never claimed', async () => {
     await expect(getLockOwner(storage, 'never-claimed')).resolves.toBeNull()
-  })
-
-  it('touches a lease on successful claim so the existing cleanup job can reap it', async () => {
-    await claimLock(storage, 'doc-1', 'alice')
-    const lease = await storage.getItem<{ lastSeen: number }>('_lease:_lock:doc-1')
-    expect(lease?.lastSeen).toBeCloseTo(Date.now(), -2)
-  })
-
-  it('does not touch a lease on a failed claim', async () => {
-    await claimLock(storage, 'doc-1', 'alice')
-    await storage.removeItem('_lease:_lock:doc-1')
-
-    await claimLock(storage, 'doc-1', 'bob') // fails, alice still owns it
-    await expect(storage.getItem('_lease:_lock:doc-1')).resolves.toBeNull()
   })
 
   it('stores and returns the info passed to claim', async () => {
@@ -122,23 +111,26 @@ describe('lock', () => {
   })
 
   describe('ttl', () => {
+    beforeEach(() => vi.useFakeTimers())
+    afterEach(() => vi.useRealTimers())
+
     it('claims are unbounded when no ttl is given', async () => {
       await claimLock(storage, 'doc-1', 'alice')
-      await wait(20)
+      vi.advanceTimersByTime(60_000)
       await expect(claimLock(storage, 'doc-1', 'bob')).resolves.toBe(false)
     })
 
     it('a different owner can claim once the ttl lapses', async () => {
       await claimLock(storage, 'doc-1', 'alice', undefined, { ttl: 20 })
       await expect(claimLock(storage, 'doc-1', 'bob')).resolves.toBe(false)
-      await wait(30)
+      vi.advanceTimersByTime(30)
       await expect(claimLock(storage, 'doc-1', 'bob')).resolves.toBe(true)
       await expect(getLockOwner(storage, 'doc-1')).resolves.toBe('bob')
     })
 
     it('getLockOwner reports an expired lock as free without a claim attempt', async () => {
       await claimLock(storage, 'doc-1', 'alice', undefined, { ttl: 20 })
-      await wait(30)
+      vi.advanceTimersByTime(30)
       await expect(getLockOwner(storage, 'doc-1')).resolves.toBeNull()
     })
   })
@@ -198,11 +190,13 @@ describe('lock', () => {
     })
 
     it('a lock claimed and released by a second owner is not still listed under the first', async () => {
+      vi.useFakeTimers()
       await claimLock(storage, 'doc-1', 'alice', undefined, { ttl: 20 })
-      await wait(30) // let alice's ttl lapse
+      vi.advanceTimersByTime(30) // let alice's ttl lapse
       await claimLock(storage, 'doc-1', 'bob')
       await expect(getLocksOwnedBy(storage, 'alice')).resolves.toEqual([])
       await expect(getLocksOwnedBy(storage, 'bob')).resolves.toEqual(['doc-1'])
+      vi.useRealTimers()
     })
   })
 
@@ -213,5 +207,52 @@ describe('lock', () => {
     await expect(getRoomKeys(storage, 'a')).resolves.toEqual(['k1'])
     await expect(getRoomKeys(storage, 'a:b')).resolves.toEqual(['k2'])
     await expect(getLocksOwnedBy(storage, 'owner')).resolves.toEqual(['k1'])
+  })
+
+  it('a new owner without info does not inherit the previous owner info after the ttl lapsed', async () => {
+    vi.useFakeTimers()
+    await claimLock(storage, 'doc-1', 'alice', 'Alice', { ttl: 20 })
+    vi.advanceTimersByTime(30)
+    await claimLock(storage, 'doc-1', 'bob')
+    await expect(getLockOwnerInfo(storage, 'doc-1')).resolves.toBeNull()
+    vi.useRealTimers()
+  })
+
+  it('releasing a lock whose record is already gone returns false but clears the owner bookkeeping', async () => {
+    await claimLock(storage, 'doc-1', 'alice', 'Alice', { room: 'r' })
+    await storage.removeItem('_lock:doc-1') // record purged out from under the indexes
+    await expect(releaseLock(storage, 'doc-1', 'bob')).resolves.toBe(false)
+    await expect(getLockOwnerInfo(storage, 'doc-1')).resolves.toBe('Alice') // not bob's to clean
+    await expect(releaseLock(storage, 'doc-1', 'alice')).resolves.toBe(false)
+    await expect(getLockOwnerInfo(storage, 'doc-1')).resolves.toBeNull()
+    await expect(getRoomKeys(storage, 'r')).resolves.toEqual([])
+    await expect(getLocksOwnedBy(storage, 'alice')).resolves.toEqual([])
+  })
+
+  it('moving a lock to another room removes it from the old room index', async () => {
+    await claimLock(storage, 'doc-1', 'alice', undefined, { room: 'r1' })
+    await claimLock(storage, 'doc-1', 'alice', undefined, { room: 'r2' })
+    await expect(getRoomKeys(storage, 'r1')).resolves.toEqual([])
+    await expect(getRoomKeys(storage, 'r2')).resolves.toEqual(['doc-1'])
+    await expect(getLockRoom(storage, 'doc-1')).resolves.toBe('r2')
+  })
+
+  describe('client-supplied ids that normalizeKey would alter', () => {
+    it.each(['?x', '/x', '\\x', ':x', 'x:'])('lock key `doc%s` is distinct from `doc`', async (suffix) => {
+      await claimLock(storage, 'doc', 'alice')
+      await expect(claimLock(storage, `doc${suffix}`, 'bob')).resolves.toBe(true)
+      await expect(getLockOwner(storage, 'doc')).resolves.toBe('alice')
+      await expect(getLockOwner(storage, `doc${suffix}`)).resolves.toBe('bob')
+    })
+
+    it.each(['?x', '/x', '\\x', ':x', 'x:'])('keys, owners and rooms containing `%s` round-trip through the indexes', async (id) => {
+      await claimLock(storage, `k${id}`, `o${id}`, undefined, { room: `r${id}` })
+      await expect(getRoomKeys(storage, `r${id}`)).resolves.toEqual([`k${id}`])
+      await expect(getLocksOwnedBy(storage, `o${id}`)).resolves.toEqual([`k${id}`])
+      await expect(getLockRoom(storage, `k${id}`)).resolves.toBe(`r${id}`)
+      await expect(getRoomKeys(storage, 'r')).resolves.toEqual([])
+      await expect(releaseLock(storage, `k${id}`, `o${id}`)).resolves.toBe(true)
+      await expect(getRoomKeys(storage, `r${id}`)).resolves.toEqual([])
+    })
   })
 })

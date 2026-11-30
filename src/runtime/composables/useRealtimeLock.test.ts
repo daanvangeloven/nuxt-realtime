@@ -1,13 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { Server } from 'socket.io'
-import { io as ioClient, type Socket as ClientSocket } from 'socket.io-client'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
-import { onUnmounted } from 'vue'
+import { effectScope, type EffectScope } from 'vue'
+import type { Socket } from 'socket.io-client'
+import { collect, flush, type Booted } from '../../../test/plugin-harness'
+import { fakeAckTimeouts, realtimeEnv, reconnect } from '../../../test/composable-utils'
 import { useRealtimeLock } from './useRealtimeLock'
 
-// Mock Nuxt app
-let clientSocket: ClientSocket
+let clientSocket: Socket
 let connectionIdRef: { value: string }
 vi.mock('#app', () => ({
   useNuxtApp: () => ({
@@ -19,144 +17,58 @@ vi.mock('#app', () => ({
   }),
 }))
 
-// Mock Vue's onUnmounted since we're not in a component context. Capturing the calls lets tests
-// simulate an unmount by invoking the registered callback directly.
-vi.mock('vue', async () => {
-  const actual = await vi.importActual('vue')
-  return {
-    ...actual,
-    onUnmounted: vi.fn(),
-  }
-})
-
-function triggerUnmount() {
-  const callback = vi.mocked(onUnmounted).mock.calls.at(-1)?.[0]
-  callback?.()
-}
-
-// Minimal server-side reimplementation of the lock:* handlers from socketio.ts. Owner is
-// keyed by the handshake's connectionId when supplied (falling back to socket.id), mirroring
-// the real plugin, so tests can exercise ownedByMe against a stable id instead of socket.id.
-let forceReleaseAllowed = false
-
-function createLockServer() {
-  const locks = new Map<string, string>()
-  const infos = new Map<string, unknown>()
-  const httpServer = createServer()
-  const io = new Server(httpServer)
-
-  io.on('connection', (socket) => {
-    const owner = (socket.handshake.auth?.connectionId as string | undefined) ?? socket.id
-
-    socket.on('lock:claim', (
-      { key, ownerInfo }: { key: string, ownerInfo?: unknown, room?: string, ttl?: number },
-      callback?: (r: { success: boolean, owned: boolean }) => void,
-    ) => {
-      const current = locks.get(key)
-      const owned = !current || current === owner
-      if (owned) {
-        locks.set(key, owner)
-        infos.set(key, ownerInfo ?? null)
-        socket.to(`lock:${key}`).emit('lock:changed', { key, owner, ownerInfo: ownerInfo ?? null })
-      }
-      callback?.({ success: true, owned })
-    })
-
-    socket.on('lock:release', (
-      { key, changed, meta }: { key: string, changed?: boolean, meta?: unknown },
-      callback?: (r: { success: boolean }) => void,
-    ) => {
-      const released = locks.get(key) === owner
-      if (released) {
-        locks.delete(key)
-        infos.delete(key)
-        socket.to(`lock:${key}`).emit('lock:changed', { key, owner: null, changed: changed ?? false, meta })
-      }
-      callback?.({ success: released })
-    })
-
-    socket.on('lock:subscribe', (key: string, callback?: (s: { key: string, owner: string | null, ownerInfo: unknown }) => void) => {
-      socket.join(`lock:${key}`)
-      callback?.({ key, owner: locks.get(key) ?? null, ownerInfo: infos.get(key) ?? null })
-    })
-
-    socket.on('lock:unsubscribe', (key: string) => {
-      socket.leave(`lock:${key}`)
-    })
-
-    socket.on('lock:forceRelease', ({ key }: { key: string }, callback?: (r: { success: boolean, error?: string }) => void) => {
-      if (!forceReleaseAllowed) {
-        callback?.({ success: false, error: 'Force-release is disabled' })
-        return
-      }
-      const current = locks.get(key)
-      if (!current) {
-        callback?.({ success: false, error: 'Lock is not held' })
-        return
-      }
-      locks.delete(key)
-      infos.delete(key)
-      io.to(`lock:${key}`).emit('lock:changed', { key, owner: null })
-      callback?.({ success: true })
-    })
-  })
-
-  return { io, httpServer, locks }
-}
-
 describe('useRealtimeLock', () => {
-  let io: Server
-  let httpServer: ReturnType<typeof createServer>
-  let serverPort: number
+  const env = realtimeEnv()
+  let b: Booted
+  let scope: EffectScope
 
-  beforeEach(async () => {
-    forceReleaseAllowed = false
-    ;({ io, httpServer } = createLockServer())
-    await new Promise<void>((resolve) => {
-      httpServer.listen(0, () => {
-        serverPort = (httpServer.address() as AddressInfo).port
-        resolve()
-      })
-    })
-    clientSocket = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => clientSocket.on('connect', () => resolve()))
-    connectionIdRef = { value: clientSocket.id! }
+  const setup = async (opts: Parameters<typeof env.boot>[0] = {}) => {
+    b = await env.boot(opts)
+    clientSocket = await env.client({ connectionId: 'me' })
+    connectionIdRef = { value: 'me' }
+  }
+  const mount = <T>(fn: () => T) => scope.run(fn)!
+
+  beforeEach(() => {
+    scope = effectScope()
   })
 
   afterEach(async () => {
-    clientSocket.close()
-    io.close()
-    await new Promise<void>(resolve => httpServer.close(() => resolve()))
+    scope.stop()
+    vi.useRealTimers()
+    await env.close()
   })
 
   it('starts unlocked and not owned', async () => {
-    const lock = useRealtimeLock('doc-1')
-    await new Promise(resolve => setTimeout(resolve, 100))
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-1'))
+    await flush(clientSocket)
 
     expect(lock.locked.value).toBe(false)
     expect(lock.ownedByMe.value).toBe(false)
   })
 
   it('claim() succeeds when free and marks ownedByMe and locked', async () => {
-    const lock = useRealtimeLock('doc-2')
-    const owned = await lock.claim()
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-2'))
 
-    expect(owned).toBe(true)
+    expect(await lock.claim()).toBe(true)
     expect(lock.ownedByMe.value).toBe(true)
     expect(lock.locked.value).toBe(true)
   })
 
   it('claim() is idempotent for the same client', async () => {
-    const lock = useRealtimeLock('doc-3')
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-3'))
     await lock.claim()
-    const owned = await lock.claim()
 
-    expect(owned).toBe(true)
+    expect(await lock.claim()).toBe(true)
     expect(lock.ownedByMe.value).toBe(true)
   })
 
   it('release() clears ownedByMe and locked', async () => {
-    const lock = useRealtimeLock('doc-4')
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-4'))
     await lock.claim()
     await lock.release()
 
@@ -164,206 +76,243 @@ describe('useRealtimeLock', () => {
     expect(lock.locked.value).toBe(false)
   })
 
-  it('release() on a lock this client does not own is a documented silent no-op', async () => {
-    const other = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => other.on('connect', () => resolve()))
-    await new Promise<void>(resolve => other.emit('lock:claim', { key: 'doc-4b' }, () => resolve()))
+  it('release() on a lock this client does not own leaves the holder and local state alone', async () => {
+    await setup()
+    const other = await b.connect({ connectionId: 'other' })
+    await other.emitWithAck('lock:claim', { key: 'doc-4b' })
+    const lock = mount(() => useRealtimeLock('doc-4b'))
+    await vi.waitFor(() => expect(lock.locked.value).toBe(true))
 
-    const lock = useRealtimeLock('doc-4b')
-    await new Promise(resolve => setTimeout(resolve, 50))
-
-    // Resolves without throwing; ownership state (never held by this client) is unaffected.
     await expect(lock.release()).resolves.toBeUndefined()
-    expect(lock.ownedByMe.value).toBe(false)
 
-    other.disconnect()
+    expect(lock.ownedByMe.value).toBe(false)
+    expect(lock.locked.value).toBe(true)
   })
 
   it('reflects a lock already held by another client as locked but not owned', async () => {
-    const other = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => other.on('connect', () => resolve()))
-    await new Promise<void>(resolve => other.emit('lock:claim', { key: 'doc-5' }, () => resolve()))
+    await setup()
+    const other = await b.connect({ connectionId: 'other' })
+    await other.emitWithAck('lock:claim', { key: 'doc-5' })
 
-    const lock = useRealtimeLock('doc-5')
-    await new Promise(resolve => setTimeout(resolve, 100))
+    const lock = mount(() => useRealtimeLock('doc-5'))
 
-    expect(lock.locked.value).toBe(true)
+    await vi.waitFor(() => expect(lock.locked.value).toBe(true))
     expect(lock.ownedByMe.value).toBe(false)
-
-    other.close()
   })
 
   it('claim() fails when the lock is held by another client', async () => {
-    const other = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => other.on('connect', () => resolve()))
-    await new Promise<void>(resolve => other.emit('lock:claim', { key: 'doc-6' }, () => resolve()))
+    await setup()
+    const other = await b.connect({ connectionId: 'other' })
+    await other.emitWithAck('lock:claim', { key: 'doc-6' })
 
-    const lock = useRealtimeLock('doc-6')
+    const lock = mount(() => useRealtimeLock('doc-6'))
     const owned = await lock.claim()
 
     expect(owned).toBe(false)
     expect(lock.locked.value).toBe(true)
     expect(lock.ownedByMe.value).toBe(false)
+  })
 
-    other.close()
+  it('claim() resolves false and changes nothing when the server denies the claim', async () => {
+    await setup({ hooks: { 'nuxt-realtime:canJoinRoom': [(ctx: { deny: (why: string) => void }) => ctx.deny('no')] } })
+    const lock = mount(() => useRealtimeLock('doc-denied', { room: 'closed' }))
+
+    expect(await lock.claim()).toBe(false)
+    expect(lock.ownedByMe.value).toBe(false)
+    expect(lock.locked.value).toBe(false)
+  })
+
+  it('claim() resolves false when the server never acks', async () => {
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-timeout'))
+    await flush(clientSocket)
+    b.hooks['nuxt-realtime:canSubscribe'] = [() => new Promise(() => {})]
+
+    fakeAckTimeouts(clientSocket)
+    const claim = lock.claim()
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(await claim).toBe(false)
+    expect(lock.ownedByMe.value).toBe(false)
   })
 
   it('reacts to another client releasing the lock', async () => {
-    const other = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => other.on('connect', () => resolve()))
-    await new Promise<void>(resolve => other.emit('lock:claim', { key: 'doc-7' }, () => resolve()))
+    await setup()
+    const other = await b.connect({ connectionId: 'other' })
+    await other.emitWithAck('lock:claim', { key: 'doc-7' })
+    const lock = mount(() => useRealtimeLock('doc-7'))
+    await vi.waitFor(() => expect(lock.locked.value).toBe(true))
 
-    const lock = useRealtimeLock('doc-7')
-    await new Promise(resolve => setTimeout(resolve, 100))
-    expect(lock.locked.value).toBe(true)
+    await other.emitWithAck('lock:release', { key: 'doc-7' })
 
-    await new Promise<void>(resolve => other.emit('lock:release', { key: 'doc-7' }, () => resolve()))
-    await new Promise(resolve => setTimeout(resolve, 100))
+    await vi.waitFor(() => expect(lock.locked.value).toBe(false))
+  })
+
+  it('releases an owned lock when the scope is disposed', async () => {
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-8'))
+    await lock.claim()
+    const other = await b.connect({ connectionId: 'other' })
+
+    scope.stop()
+
+    await vi.waitFor(async () => expect((await other.emitWithAck('lock:claim', { key: 'doc-8' })).owned).toBe(true))
+  })
+
+  it('leaves another client\'s lock alone when a non-owner scope is disposed', async () => {
+    await setup()
+    const other = await b.connect({ connectionId: 'other' })
+    await other.emitWithAck('lock:claim', { key: 'doc-9' })
+    const lock = mount(() => useRealtimeLock('doc-9'))
+    await vi.waitFor(() => expect(lock.locked.value).toBe(true))
+
+    scope.stop()
+    await flush(clientSocket)
+
+    const state = await b.connect().then(s => s.emitWithAck('lock:subscribe', 'doc-9'))
+    expect(state.owner).toBe('other')
+  })
+
+  it('releases the lock when the scope is disposed while claim() is still in flight', async () => {
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-inflight'))
+    await flush(clientSocket)
+    const other = await b.connect({ connectionId: 'other' })
+
+    const claim = lock.claim()
+    scope.stop()
+    await claim
+
+    await vi.waitFor(async () => expect((await other.emitWithAck('lock:claim', { key: 'doc-inflight' })).owned).toBe(true))
+  })
+
+  it('stops reacting to lock changes after the scope is disposed', async () => {
+    await setup()
+    const other = await b.connect({ connectionId: 'other' })
+    const lock = mount(() => useRealtimeLock('doc-disposed'))
+    await flush(clientSocket)
+    scope.stop()
+
+    await other.emitWithAck('lock:claim', { key: 'doc-disposed' })
+    await flush(clientSocket)
 
     expect(lock.locked.value).toBe(false)
-
-    other.close()
-  })
-
-  it('best-effort releases an owned lock on unmount', async () => {
-    const lock = useRealtimeLock('doc-8')
-    await lock.claim()
-    expect(lock.ownedByMe.value).toBe(true)
-
-    triggerUnmount()
-    await new Promise(resolve => setTimeout(resolve, 100))
-
-    const other = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => other.on('connect', () => resolve()))
-    const owned = await new Promise<boolean>(resolve =>
-      other.emit('lock:claim', { key: 'doc-8' }, (response: { owned: boolean }) => resolve(response.owned)),
-    )
-
-    expect(owned).toBe(true)
-    other.close()
-  })
-
-  it('does not emit lock:release on unmount when the lock is not owned', async () => {
-    const lock = useRealtimeLock('doc-9')
-    await new Promise(resolve => setTimeout(resolve, 100))
-    expect(lock.ownedByMe.value).toBe(false)
-
-    const emitSpy = vi.spyOn(clientSocket, 'emit')
-    triggerUnmount()
-
-    expect(emitSpy).not.toHaveBeenCalledWith('lock:release', expect.objectContaining({ key: 'doc-9' }), expect.anything())
-    emitSpy.mockRestore()
   })
 
   it('broadcasts ownerInfo passed to claim, and reflects it for other clients', async () => {
-    const lock = useRealtimeLock('doc-10', { ownerInfo: 'Alice' })
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-10', { ownerInfo: 'Alice' }))
     await lock.claim()
     expect(lock.ownerInfo.value).toBe('Alice')
 
-    const other = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => other.on('connect', () => resolve()))
-    const state = await new Promise<{ owner: string | null, ownerInfo: unknown }>(resolve =>
-      other.emit('lock:subscribe', 'doc-10', resolve),
-    )
+    const other = await b.connect()
+    const state = await other.emitWithAck('lock:subscribe', 'doc-10')
 
     expect(state.ownerInfo).toBe('Alice')
-    other.close()
   })
 
   it('supports an arbitrary JSON-serializable ownerInfo shape via the generic', async () => {
-    const lock = useRealtimeLock<{ name: string, avatarUrl: string }>('doc-11', {
+    await setup()
+    const lock = mount(() => useRealtimeLock<{ name: string, avatarUrl: string }>('doc-11', {
       ownerInfo: { name: 'Alice', avatarUrl: '/alice.png' },
-    })
+    }))
     await lock.claim()
 
     expect(lock.ownerInfo.value).toEqual({ name: 'Alice', avatarUrl: '/alice.png' })
   })
 
   it('calls onReleased with changed:true when the release says the value changed', async () => {
-    const other = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => other.on('connect', () => resolve()))
-    await new Promise<void>(resolve => other.emit('lock:claim', { key: 'doc-12' }, () => resolve()))
-
+    await setup()
+    const other = await b.connect({ connectionId: 'other' })
+    await other.emitWithAck('lock:claim', { key: 'doc-12' })
     const onReleased = vi.fn()
-    useRealtimeLock('doc-12', { onReleased })
-    await new Promise(resolve => setTimeout(resolve, 100))
+    mount(() => useRealtimeLock('doc-12', { onReleased }))
+    await flush(clientSocket)
 
-    await new Promise<void>(resolve => other.emit('lock:release', { key: 'doc-12', changed: true }, () => resolve()))
-    await new Promise(resolve => setTimeout(resolve, 100))
+    await other.emitWithAck('lock:release', { key: 'doc-12', changed: true })
 
-    expect(onReleased).toHaveBeenCalledWith({ changed: true })
-    other.close()
+    await vi.waitFor(() => expect(onReleased).toHaveBeenCalledWith({ changed: true }))
   })
 
   it('calls onReleased with changed:false when the release does not follow a value change', async () => {
-    const other = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => other.on('connect', () => resolve()))
-    await new Promise<void>(resolve => other.emit('lock:claim', { key: 'doc-13' }, () => resolve()))
-
+    await setup()
+    const other = await b.connect({ connectionId: 'other' })
+    await other.emitWithAck('lock:claim', { key: 'doc-13' })
     const onReleased = vi.fn()
-    useRealtimeLock('doc-13', { onReleased })
-    await new Promise(resolve => setTimeout(resolve, 100))
+    mount(() => useRealtimeLock('doc-13', { onReleased }))
+    await flush(clientSocket)
 
-    await new Promise<void>(resolve => other.emit('lock:release', { key: 'doc-13' }, () => resolve()))
-    await new Promise(resolve => setTimeout(resolve, 100))
+    await other.emitWithAck('lock:release', { key: 'doc-13' })
 
-    expect(onReleased).toHaveBeenCalledWith({ changed: false })
-    other.close()
+    await vi.waitFor(() => expect(onReleased).toHaveBeenCalledWith({ changed: false }))
   })
 
   it('ownedByMe tracks the stable connectionId rather than socket.id', async () => {
-    // Reconnect this client with a connectionId in its handshake, and have the "owner"
-    // recorded server-side be that connectionId (as the real plugin does), ownedByMe must
-    // still resolve to true, proving it doesn't compare against socket.id under the hood.
-    clientSocket.close()
-    clientSocket = ioClient(`http://localhost:${serverPort}`, { auth: { connectionId: 'stable-connection-id' } })
-    await new Promise<void>(resolve => clientSocket.on('connect', () => resolve()))
-    connectionIdRef.value = 'stable-connection-id'
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-14'))
 
-    const lock = useRealtimeLock('doc-14')
-    const owned = await lock.claim()
-
-    expect(owned).toBe(true)
+    expect(await lock.claim()).toBe(true)
     expect(lock.ownedByMe.value).toBe(true)
-    expect(clientSocket.id).not.toBe('stable-connection-id')
+    expect(clientSocket.id).not.toBe('me')
   })
 
   it('release() passes meta through to other clients\' lock:changed', async () => {
-    const lock = useRealtimeLock('doc-15')
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-15'))
     await lock.claim()
-
-    const other = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => other.on('connect', () => resolve()))
-    const received: unknown[] = []
-    other.on('lock:changed', data => received.push(data))
-    await new Promise<void>(resolve => other.emit('lock:subscribe', 'doc-15', () => resolve()))
+    const other = await b.connect()
+    const received = collect(other, 'lock:changed')
+    await other.emitWithAck('lock:subscribe', 'doc-15')
 
     await lock.release({ meta: { savedAt: 123 } })
-    await new Promise(resolve => setTimeout(resolve, 100))
 
-    expect(received).toEqual([{ key: 'doc-15', owner: null, changed: false, meta: { savedAt: 123 } }])
-    other.close()
+    await vi.waitFor(() => expect(received).toEqual([{ key: 'doc-15', owner: null, changed: false, meta: { savedAt: 123 } }]))
+  })
+
+  it('release() keeps local state when the release fails', async () => {
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-release-fails'))
+    await lock.claim()
+    // The server errors while releasing (it reads the lock's room from storage first).
+    vi.spyOn(b.internal, 'getItem').mockRejectedValueOnce(new Error('storage down'))
+
+    await lock.release()
+
+    expect(lock.ownedByMe.value).toBe(true)
+    expect(lock.locked.value).toBe(true)
   })
 
   it('forceRelease() is denied by default and does not clear local state', async () => {
-    const lock = useRealtimeLock('doc-16')
+    await setup()
+    const lock = mount(() => useRealtimeLock('doc-16'))
     await lock.claim()
 
-    const result = await lock.forceRelease()
-
-    expect(result).toBe(false)
+    expect(await lock.forceRelease()).toBe(false)
     expect(lock.ownedByMe.value).toBe(true)
   })
 
   it('forceRelease() succeeds and clears local state when the server allows it', async () => {
-    const lock = useRealtimeLock('doc-17')
+    await setup({ hooks: { 'nuxt-realtime:canForceRelease': [(ctx: { allow: boolean }) => {
+      ctx.allow = true
+    }] } })
+    const lock = mount(() => useRealtimeLock('doc-17'))
     await lock.claim()
 
-    forceReleaseAllowed = true
-    const result = await lock.forceRelease()
-
-    expect(result).toBe(true)
+    expect(await lock.forceRelease()).toBe(true)
     expect(lock.ownedByMe.value).toBe(false)
     expect(lock.locked.value).toBe(false)
+  })
+
+  it('resubscribes after a reconnect and keeps following lock changes', async () => {
+    await setup()
+    const other = await b.connect({ connectionId: 'other' })
+    const lock = mount(() => useRealtimeLock('doc-reconnect'))
+    await flush(clientSocket)
+
+    await reconnect(clientSocket)
+    await other.emitWithAck('lock:claim', { key: 'doc-reconnect', ownerInfo: 'Bob' })
+
+    await vi.waitFor(() => expect(lock.locked.value).toBe(true))
+    expect(lock.ownerInfo.value).toBe('Bob')
   })
 })

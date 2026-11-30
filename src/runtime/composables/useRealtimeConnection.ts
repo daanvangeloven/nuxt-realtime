@@ -1,6 +1,6 @@
 import { useNuxtApp } from '#app'
 import type { Socket } from 'socket.io-client'
-import { onUnmounted, readonly, ref, type Ref } from 'vue'
+import { onScopeDispose, readonly, ref, type Ref } from 'vue'
 
 export type ConnectionStatus = 'connected' | 'disconnected' | 'connecting' | 'reconnecting'
 
@@ -87,7 +87,7 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions = {}
     manager.on('reconnect', onReconnect)
     manager.on('reconnect_attempt', onReconnectAttempt)
 
-    onUnmounted(() => {
+    onScopeDispose(() => {
       socket.off('connect', onConnect)
       socket.off('disconnect', onDisconnect)
       socket.off('connect_error', onConnectError)

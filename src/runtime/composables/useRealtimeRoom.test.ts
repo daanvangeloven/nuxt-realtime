@@ -1,11 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { Server } from 'socket.io'
-import { io as ioClient, type Socket as ClientSocket } from 'socket.io-client'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { effectScope, type EffectScope } from 'vue'
+import type { Socket } from 'socket.io-client'
+import { flush, type Booted } from '../../../test/plugin-harness'
+import { fakeAckTimeouts, realtimeEnv } from '../../../test/composable-utils'
 import { useRealtimeRoom } from './useRealtimeRoom'
 
-let clientSocket: ClientSocket
+let clientSocket: Socket
 vi.mock('#app', () => ({
   useNuxtApp: () => ({
     $realtimeSocket: clientSocket,
@@ -16,204 +16,179 @@ vi.mock('#app', () => ({
   }),
 }))
 
-// Minimal server-side reimplementation of room:join/room:leave plus enough of
-// presence:*/lock:*/event:*/storage:* to exercise useRealtimeRoom's delegation.
-function createRoomServer() {
-  const roomMembers = new Map<string, Set<string>>()
-  const presenceMembers = new Map<string, unknown>()
-  const locks = new Map<string, string>()
-  const lockInfo = new Map<string, unknown>()
-  const values = new Map<string, unknown>()
-  const httpServer = createServer()
-  const io = new Server(httpServer)
-
-  io.on('connection', (socket) => {
-    socket.on('room:join', (roomId: string, callback?: (r: { success: boolean }) => void) => {
-      (roomMembers.get(roomId) ?? roomMembers.set(roomId, new Set()).get(roomId)!).add(socket.id)
-      socket.join(`room:${roomId}`)
-      callback?.({ success: true })
-    })
-
-    socket.on('room:leave', (roomId: string, callback?: (r: { success: boolean }) => void) => {
-      roomMembers.get(roomId)?.delete(socket.id)
-      socket.leave(`room:${roomId}`)
-      callback?.({ success: true })
-    })
-
-    socket.on('presence:join', ({ room, info }: { room: string, info?: unknown }, callback?: (r: { success: boolean }) => void) => {
-      presenceMembers.set(`${room}:${socket.id}`, info ?? null)
-      socket.join(`presence:${room}`)
-      callback?.({ success: true })
-    })
-
-    socket.on('presence:subscribeRoom', (room: string, callback: (s: Record<string, unknown>) => void) => {
-      const snapshot: Record<string, unknown> = {}
-      for (const [k, v] of presenceMembers) {
-        if (k.startsWith(`${room}:`)) snapshot[k.slice(room.length + 1)] = v
-      }
-      callback(snapshot)
-    })
-
-    socket.on('lock:claim', ({ key, room, ownerInfo }: { key: string, room?: string, ownerInfo?: unknown }, callback?: (r: { success: boolean, owned: boolean }) => void) => {
-      const lockKey = room ? `${room}:${key}` : key
-      const current = locks.get(lockKey)
-      const owned = !current || current === socket.id
-      if (owned) {
-        locks.set(lockKey, socket.id)
-        lockInfo.set(lockKey, ownerInfo ?? null)
-      }
-      callback?.({ success: true, owned })
-    })
-
-    socket.on('lock:subscribe', (key: string, callback?: (s: { key: string, owner: string | null }) => void) => {
-      callback?.({ key, owner: locks.get(key) ?? null })
-    })
-
-    socket.on('lock:subscribeRoom', (room: string, callback: (s: Record<string, { owner: string, ownerInfo?: unknown }>) => void) => {
-      const snapshot: Record<string, { owner: string, ownerInfo?: unknown }> = {}
-      for (const [lockKey, owner] of locks) {
-        if (lockKey.startsWith(`${room}:`)) {
-          snapshot[lockKey.slice(room.length + 1)] = { owner, ownerInfo: lockInfo.get(lockKey) ?? null }
-        }
-      }
-      callback(snapshot)
-    })
-
-    socket.on('storage:set', ({ key, value }: { key: string, value: unknown }, callback?: (r: { success: boolean }) => void) => {
-      values.set(key, value)
-      callback?.({ success: true })
-    })
-
-    socket.on('storage:get', (key: string, callback: (v: unknown) => void) => {
-      callback(values.get(key) ?? null)
-    })
-
-    socket.on('event:subscribe', (channel: string) => {
-      socket.join(`event:${channel}`)
-    })
-    socket.on('event:publish', ({ channel, data }: { channel: string, data: unknown }, callback?: (r: { success: boolean }) => void) => {
-      socket.to(`event:${channel}`).emit('event:received', { channel, data })
-      callback?.({ success: true })
-    })
-  })
-
-  return { io, httpServer, roomMembers }
-}
+const denyAll = [(ctx: { deny: (why: string) => void }) => ctx.deny('no')]
 
 describe('useRealtimeRoom', () => {
-  let io: Server
-  let httpServer: ReturnType<typeof createServer>
-  let serverPort: number
-  let roomMembers: Map<string, Set<string>>
+  const env = realtimeEnv()
+  let b: Booted
+  let scope: EffectScope
 
-  beforeEach(async () => {
-    ;({ io, httpServer, roomMembers } = createRoomServer())
-    await new Promise<void>((resolve) => {
-      httpServer.listen(0, () => {
-        serverPort = (httpServer.address() as AddressInfo).port
-        resolve()
-      })
-    })
-    clientSocket = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => clientSocket.on('connect', () => resolve()))
+  const setup = async (opts: Parameters<typeof env.boot>[0] = {}) => {
+    b = await env.boot(opts)
+    clientSocket = await env.client()
+  }
+  const mount = <T>(fn: () => T) => scope.run(fn)!
+
+  beforeEach(() => {
+    scope = effectScope()
   })
 
   afterEach(async () => {
-    clientSocket.close()
-    io.close()
-    await new Promise<void>(resolve => httpServer.close(() => resolve()))
+    scope.stop()
+    vi.useRealTimers()
+    await env.close()
   })
 
   it('auto-joins the room on setup and reflects it in `joined`', async () => {
-    const { joined } = useRealtimeRoom('project-42')
-    await new Promise(resolve => setTimeout(resolve, 100))
+    const roomCreated = vi.fn()
+    await setup({ hooks: { 'nuxt-realtime:roomCreated': [roomCreated] } })
+    const { joined } = mount(() => useRealtimeRoom('project-42'))
 
-    expect(joined.value).toBe(true)
-    expect(roomMembers.get('project-42')?.has(clientSocket.id!)).toBe(true)
+    await vi.waitFor(() => expect(joined.value).toBe(true))
+    expect(roomCreated).toHaveBeenCalledWith({ roomId: 'project-42' })
   })
 
-  it('leave() clears `joined` and removes membership', async () => {
-    const { joined, leave } = useRealtimeRoom('project-42')
-    await new Promise(resolve => setTimeout(resolve, 100))
+  it('stays out of the room and resolves join() false when the server denies it', async () => {
+    await setup({ hooks: { 'nuxt-realtime:canJoinRoom': denyAll } })
+    const roomCreated = vi.fn()
+    b.hooks['nuxt-realtime:roomCreated'] = [roomCreated]
+    const { joined, join } = mount(() => useRealtimeRoom('closed'))
+
+    expect(await join()).toBe(false)
+    expect(joined.value).toBe(false)
+    expect(roomCreated).not.toHaveBeenCalled()
+  })
+
+  it('leave() clears `joined` and the room reports empty', async () => {
+    const roomEmpty = vi.fn()
+    await setup({ hooks: { 'nuxt-realtime:roomEmpty': [roomEmpty] } })
+    const { joined, leave } = mount(() => useRealtimeRoom('project-42'))
+    await vi.waitFor(() => expect(joined.value).toBe(true))
 
     await leave()
 
     expect(joined.value).toBe(false)
-    expect(roomMembers.get('project-42')?.has(clientSocket.id!)).toBe(false)
+    expect(roomEmpty).toHaveBeenCalledWith({ roomId: 'project-42' })
+  })
+
+  it('sets `joined` to false when the connection drops', async () => {
+    await setup()
+    const { joined } = mount(() => useRealtimeRoom('project-42'))
+    await vi.waitFor(() => expect(joined.value).toBe(true))
+
+    clientSocket.disconnect()
+
+    expect(joined.value).toBe(false)
+  })
+
+  it('rejoins after a reconnect', async () => {
+    await setup()
+    const { joined } = mount(() => useRealtimeRoom('project-42'))
+    await vi.waitFor(() => expect(joined.value).toBe(true))
+
+    clientSocket.io.engine.close()
+    await vi.waitFor(() => expect(joined.value).toBe(false))
+    await vi.waitFor(() => expect(joined.value).toBe(true))
+  })
+
+  it('join() and leave() resolve when the server never acks', async () => {
+    await setup()
+    const { join, leave } = mount(() => useRealtimeRoom('project-42'))
+    await flush(clientSocket)
+    b.hooks['nuxt-realtime:canJoinRoom'] = [() => new Promise(() => {})]
+    fakeAckTimeouts(clientSocket)
+
+    const joined = join()
+    const left = leave()
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(await joined).toBe(false)
+    await expect(left).resolves.toBeUndefined()
+  })
+
+  it('leaves the room when the scope is disposed', async () => {
+    const roomEmpty = vi.fn()
+    await setup({ hooks: { 'nuxt-realtime:roomEmpty': [roomEmpty] } })
+    const { joined } = mount(() => useRealtimeRoom('project-42'))
+    await vi.waitFor(() => expect(joined.value).toBe(true))
+
+    scope.stop()
+
+    await vi.waitFor(() => expect(roomEmpty).toHaveBeenCalledWith({ roomId: 'project-42' }))
+  })
+
+  it('stops tracking connection changes after the scope is disposed', async () => {
+    await setup()
+    const { joined } = mount(() => useRealtimeRoom('project-42'))
+    await vi.waitFor(() => expect(joined.value).toBe(true))
+    scope.stop()
+
+    clientSocket.disconnect()
+
+    expect(joined.value).toBe(true)
   })
 
   it('presence() scopes to this room without needing to pass the room again', async () => {
-    const room = useRealtimeRoom('project-42')
-    await new Promise<void>(resolve => clientSocket.emit('presence:join', { room: 'project-42', info: 'Alice' }, () => resolve()))
+    await setup()
+    const other = await b.connect()
+    await other.emitWithAck('presence:join', { room: 'project-42', info: 'Alice' })
+    const room = mount(() => useRealtimeRoom('project-42'))
 
-    const { members } = room.presence()
-    await new Promise(resolve => setTimeout(resolve, 100))
+    const { members } = mount(() => room.presence())
 
-    expect(Object.values(members.value)).toContain('Alice')
+    await vi.waitFor(() => expect(Object.values(members.value)).toEqual(['Alice']))
   })
 
-  it('lock() scopes the key to this room, distinct from the same key in another room', async () => {
-    const other = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => other.on('connect', () => resolve()))
+  it('lock() tags the room but locks by key alone: the same key in another room is the same lock', async () => {
+    await setup()
+    const other = await b.connect()
+    const roomA = mount(() => useRealtimeRoom('project-a'))
+    const lockA = mount(() => roomA.lock('doc-1'))
 
-    const roomA = useRealtimeRoom('project-a')
-    const lockA = roomA.lock('doc-1')
-    const ownedA = await lockA.claim()
+    expect(await lockA.claim()).toBe(true)
+    const viaRoomB = await other.emitWithAck('lock:claim', { key: 'doc-1', room: 'project-b' })
 
-    const ownedB = await new Promise<boolean>((resolve) => {
-      other.emit('lock:claim', { key: 'doc-1', room: 'project-b' }, (r: { owned: boolean }) => resolve(r.owned))
-    })
-
-    expect(ownedA).toBe(true)
-    expect(ownedB).toBe(true) // different room -> different underlying key, no conflict with clientSocket's claim
-
-    const { locks } = roomA.locks()
-    await new Promise(resolve => setTimeout(resolve, 100))
-    expect(locks.value['doc-1']?.owner).toBe(clientSocket.id) // room A's lock is untouched by room B's claim
-
-    other.close()
+    expect(viaRoomB.owned).toBe(false)
+    const { locks } = mount(() => roomA.locks())
+    await vi.waitFor(() => expect(locks.value['doc-1']?.owner).toBe(clientSocket.id))
   })
 
   it('locks() gives a bulk read-only snapshot of every lock tagged with this room', async () => {
-    const room = useRealtimeRoom('project-42')
-    await room.lock('doc-1', { ownerInfo: 'Alice' }).claim()
-    await room.lock('doc-2', { ownerInfo: 'Bob' }).claim()
+    await setup()
+    const room = mount(() => useRealtimeRoom('project-42'))
+    await mount(() => room.lock('doc-1', { ownerInfo: 'Alice' })).claim()
+    await mount(() => room.lock('doc-2', { ownerInfo: 'Bob' })).claim()
 
-    const { locks } = room.locks()
-    await new Promise(resolve => setTimeout(resolve, 100))
+    const { locks } = mount(() => room.locks())
 
-    expect(locks.value).toEqual({
+    await vi.waitFor(() => expect(locks.value).toEqual({
       'doc-1': { owner: clientSocket.id, ownerInfo: 'Alice' },
       'doc-2': { owner: clientSocket.id, ownerInfo: 'Bob' },
-    })
+    }))
   })
 
   it('state() namespaces the key under the room id', async () => {
-    const room = useRealtimeRoom('project-42')
-    const count = room.state('count', 0)
-    await new Promise(resolve => setTimeout(resolve, 100))
+    await setup()
+    const room = mount(() => useRealtimeRoom('project-42'))
+    const count = mount(() => room.state('count', 0))
+    await vi.waitFor(() => expect(count.loading.value).toBe(false))
 
     count.value = 5
-    await new Promise(resolve => setTimeout(resolve, 100))
 
-    const raw = await new Promise(resolve => clientSocket.emit('storage:get', 'room:project-42:count', resolve))
-    expect(raw).toBe(5)
+    const other = await b.connect()
+    await vi.waitFor(async () => expect(await other.emitWithAck('storage:get', 'room:project-42:count')).toBe(5))
   })
 
   it('events() namespaces the channel under the room id', async () => {
-    const other = ioClient(`http://localhost:${serverPort}`)
-    await new Promise<void>(resolve => other.on('connect', () => resolve()))
-    other.emit('event:subscribe', 'project-42:chat')
-    await new Promise(resolve => setTimeout(resolve, 50))
-
+    await setup()
+    const other = await b.connect()
+    await other.emitWithAck('event:subscribe', 'project-42:chat')
     const received: unknown[] = []
     other.on('event:received', data => received.push(data))
+    const room = mount(() => useRealtimeRoom('project-42'))
 
-    const room = useRealtimeRoom('project-42')
-    await room.events().publish('chat', { text: 'hi' })
-    await new Promise(resolve => setTimeout(resolve, 100))
+    await mount(() => room.events()).publish('chat', { text: 'hi' })
 
-    expect(received).toEqual([{ channel: 'project-42:chat', data: { text: 'hi' } }])
-    other.close()
+    await vi.waitFor(() => expect(received).toEqual([{ channel: 'project-42:chat', data: { text: 'hi' } }]))
   })
 })

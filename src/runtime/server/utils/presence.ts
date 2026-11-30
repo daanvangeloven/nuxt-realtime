@@ -11,8 +11,8 @@ const CONN_ROOMS_PREFIX = '_connrooms:'
  * lock.ts for the bug this pattern avoids).
  */
 export async function joinPresence(storage: Storage, room: string, connectionId: string, info: unknown = null): Promise<void> {
-  await storage.setItem(`${PRESENCE_PREFIX}${encodeSegment(room)}:${connectionId}`, info)
-  await storage.setItem(`${CONN_ROOMS_PREFIX}${encodeSegment(connectionId)}:${room}`, true)
+  await storage.setItem(`${PRESENCE_PREFIX}${encodeSegment(room)}:${encodeSegment(connectionId)}`, info)
+  await storage.setItem(`${CONN_ROOMS_PREFIX}${encodeSegment(connectionId)}:${encodeSegment(room)}`, true)
 }
 
 /**
@@ -20,12 +20,12 @@ export async function joinPresence(storage: Storage, room: string, connectionId:
  * can skip broadcasting a leave for a connection that was never a member.
  */
 export async function leavePresence(storage: Storage, room: string, connectionId: string): Promise<boolean> {
-  const key = `${PRESENCE_PREFIX}${encodeSegment(room)}:${connectionId}`
+  const key = `${PRESENCE_PREFIX}${encodeSegment(room)}:${encodeSegment(connectionId)}`
   const existed = await storage.hasItem(key)
   if (existed) {
     await storage.removeItem(key)
   }
-  await storage.removeItem(`${CONN_ROOMS_PREFIX}${encodeSegment(connectionId)}:${room}`)
+  await storage.removeItem(`${CONN_ROOMS_PREFIX}${encodeSegment(connectionId)}:${encodeSegment(room)}`)
   return existed
 }
 
@@ -37,7 +37,7 @@ export async function getPresenceSnapshot(storage: Storage, room: string): Promi
   const keys = await storage.getKeys(prefix)
   const snapshot: Record<string, unknown> = {}
   for (const key of keys) {
-    snapshot[key.slice(prefix.length)] = await storage.getItem(key)
+    snapshot[decodeURIComponent(key.slice(prefix.length))] = await storage.getItem(key)
   }
   return snapshot
 }
@@ -50,5 +50,5 @@ export async function getPresenceSnapshot(storage: Storage, room: string): Promi
 export async function getRoomsForConnection(storage: Storage, connectionId: string): Promise<string[]> {
   const prefix = `${CONN_ROOMS_PREFIX}${encodeSegment(connectionId)}:`
   const keys = await storage.getKeys(prefix)
-  return keys.map(k => k.slice(prefix.length))
+  return keys.map(k => decodeURIComponent(k.slice(prefix.length)))
 }

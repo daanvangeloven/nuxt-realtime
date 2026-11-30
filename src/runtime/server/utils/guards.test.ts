@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { createRateLimiter, isOriginAllowed, isReservedKey, isValidKey, isWithinSize, normalizeStorageKey, safeEqual } from './guards'
 
 describe('normalizeStorageKey', () => {
@@ -85,5 +85,16 @@ describe('isOriginAllowed', () => {
     expect(isOriginAllowed(req({ origin }), true)).toBe(true)
     expect(isOriginAllowed(req({ origin }), ['https://other.test'])).toBe(false)
     expect(isOriginAllowed(req({ origin: 'https://evil.test' }), 'https://app.test')).toBe(false)
+  })
+  it('trusts a function-valued cors.origin without evaluating it', () => {
+    const fn = vi.fn(() => false)
+    expect(isOriginAllowed(req({ origin: 'https://evil.test' }), fn)).toBe(true)
+    expect(fn).not.toHaveBeenCalled()
+  })
+
+  it('accepts any entry of a comma-separated x-forwarded-host, ignoring whitespace', () => {
+    const headers = { 'host': 'internal:3000', 'x-forwarded-host': 'cdn.test, app.test', 'origin': 'https://app.test' }
+    expect(isOriginAllowed(req(headers), undefined)).toBe(true)
+    expect(isOriginAllowed(req({ ...headers, origin: 'https://evil.test' }), undefined)).toBe(false)
   })
 })

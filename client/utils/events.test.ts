@@ -40,6 +40,29 @@ describe('appendEvents', () => {
     expect(result.lastId).toBe(5)
   })
 
+  it('takes the highest id as lastId when incoming ids arrive out of order', () => {
+    const result = appendEvents({
+      existing: [entry(1)],
+      incoming: [entry(2), entry(5), entry(3)],
+      lastId: 1,
+      maxEntries: 10,
+    })
+
+    expect(result.lastId).toBe(5)
+    expect(result.events.map(e => e.id)).toEqual([2, 5, 3, 1])
+  })
+
+  it('never moves lastId backwards when every incoming id is older', () => {
+    const result = appendEvents({
+      existing: [],
+      incoming: [entry(2), entry(3)],
+      lastId: 9,
+      maxEntries: 10,
+    })
+
+    expect(result.lastId).toBe(9)
+  })
+
   it('keeps lastId unchanged when incoming is empty', () => {
     const result = appendEvents({
       existing: [entry(1)],

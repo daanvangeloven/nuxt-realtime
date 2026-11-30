@@ -92,4 +92,21 @@ describe('presence', () => {
     await expect(getPresenceSnapshot(storage, 'a')).resolves.toEqual({ 'conn-1': null })
     await expect(getPresenceSnapshot(storage, 'a:b')).resolves.toEqual({ 'conn-2': null })
   })
+
+  it.each(['?x', '/x', '\\x', ':x', 'x:'])('connection `victim%s` does not overwrite `victim` and leaves no ghost after leaving', async (suffix) => {
+    await joinPresence(storage, 'a', 'victim', 'real')
+    await joinPresence(storage, 'a', `victim${suffix}`, 'other')
+    await joinPresence(storage, `a${suffix}`, 'victim', 'elsewhere')
+
+    expect(await getPresenceSnapshot(storage, 'a')).toEqual({ victim: 'real', [`victim${suffix}`]: 'other' })
+    expect(await getPresenceSnapshot(storage, `a${suffix}`)).toEqual({ victim: 'elsewhere' })
+    expect((await getRoomsForConnection(storage, 'victim')).sort()).toEqual(['a', `a${suffix}`].sort())
+
+    expect(await leavePresence(storage, `a${suffix}`, 'victim')).toBe(true)
+    expect(await leavePresence(storage, 'a', `victim${suffix}`)).toBe(true)
+    expect(await getPresenceSnapshot(storage, 'a')).toEqual({ victim: 'real' })
+    expect(await getPresenceSnapshot(storage, `a${suffix}`)).toEqual({})
+    expect(await getRoomsForConnection(storage, `victim${suffix}`)).toEqual([])
+    expect(await getRoomsForConnection(storage, 'victim')).toEqual(['a'])
+  })
 })

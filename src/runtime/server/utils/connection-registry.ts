@@ -1,6 +1,7 @@
 import type { Storage } from 'unstorage'
 import { claimOnce } from './lock'
 import { safeEqual } from './guards'
+import { encodeSegment } from './keys'
 
 export interface ConnectionRecord {
   socketId: string
@@ -36,26 +37,25 @@ export function createConnectionRegistry(storage: Storage, options: { staleGrace
 
   return {
     async register(connectionId, socketId, info = null, secret, instanceId) {
-      await storage.setItem<ConnectionRecord>(PREFIX + connectionId, { socketId, info, staleAt: null, ...(secret && { secret }), ...(instanceId && { instanceId }) })
+      await storage.setItem<ConnectionRecord>(PREFIX + encodeSegment(connectionId), { socketId, info, staleAt: null, ...(secret && { secret }), ...(instanceId && { instanceId }) })
     },
 
     async reclaim(connectionId, socketId, secret, instanceId) {
       // Concurrent reconnects can both read the same stale record before either writes back,
       // so the read-check-write below is only safe done by one claimant at a time. `claimOnce`
-      // (optimistic write-then-verify, race-free regardless of storage driver) guards it as a
-      // mutex, same pattern room-registry.ts uses for its own claim/close critical sections.
-      const mutexKey = RECLAIM_PREFIX + connectionId
+      // guards it as a mutex, same pattern room-registry.ts uses for its own claim/close critical sections.
+      const mutexKey = RECLAIM_PREFIX + encodeSegment(connectionId)
       const wonMutex = await claimOnce(storage, mutexKey, socketId, RECLAIM_MUTEX_TTL_MS)
       if (!wonMutex) return false
 
       try {
-        const existing = await storage.getItem<ConnectionRecord>(PREFIX + connectionId)
+        const existing = await storage.getItem<ConnectionRecord>(PREFIX + encodeSegment(connectionId))
         // A connectionId is client-supplied, so a live (non-stale) record belongs to a socket
         // that's still connected: refuse to hand its identity to a different socket.
         if (!existing || existing.staleAt === null) return false
         // The id alone is not a credential: it is broadcast to other clients as lock/presence owner.
         if (existing.secret !== undefined && !(typeof secret === 'string' && safeEqual(existing.secret, secret))) return false
-        await storage.setItem<ConnectionRecord>(PREFIX + connectionId, { ...existing, socketId, staleAt: null, ...(instanceId && { instanceId }) })
+        await storage.setItem<ConnectionRecord>(PREFIX + encodeSegment(connectionId), { ...existing, socketId, staleAt: null, ...(instanceId && { instanceId }) })
         return true
       }
       finally {
@@ -64,13 +64,13 @@ export function createConnectionRegistry(storage: Storage, options: { staleGrace
     },
 
     async lookup(connectionId) {
-      return (await storage.getItem<ConnectionRecord>(PREFIX + connectionId)) ?? null
+      return (await storage.getItem<ConnectionRecord>(PREFIX + encodeSegment(connectionId))) ?? null
     },
 
     async markStale(connectionId, socketId) {
-      const existing = await storage.getItem<ConnectionRecord>(PREFIX + connectionId)
+      const existing = await storage.getItem<ConnectionRecord>(PREFIX + encodeSegment(connectionId))
       if (!existing || existing.socketId !== socketId) return
-      await storage.setItem<ConnectionRecord>(PREFIX + connectionId, { ...existing, staleAt: Date.now() })
+      await storage.setItem<ConnectionRecord>(PREFIX + encodeSegment(connectionId), { ...existing, staleAt: Date.now() })
     },
 
     isGraceExpired(record, now = Date.now()) {
@@ -78,14 +78,14 @@ export function createConnectionRegistry(storage: Storage, options: { staleGrace
     },
 
     async remove(connectionId) {
-      await storage.removeItem(PREFIX + connectionId)
+      await storage.removeItem(PREFIX + encodeSegment(connectionId))
     },
 
     async listIds() {
       // Scoped to PREFIX so a CAS-capable driver (e.g. Redis) can SCAN just this namespace
       // instead of the whole keyspace on every sweep tick.
       const keys = await storage.getKeys(PREFIX)
-      return keys.map(k => k.slice(PREFIX.length))
+      return keys.map(k => decodeURIComponent(k.slice(PREFIX.length)))
     },
   }
 }

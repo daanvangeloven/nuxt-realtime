@@ -84,8 +84,10 @@ export interface PresenceChangedPayload {
   room: string
   /** Opaque connection identifier of the member, never a raw socket.id. */
   connectionId: string
-  /** null means this connectionId left the room. */
+  /** The member's info; may be null for a member who joined without any. */
   info: unknown | null
+  /** Set when this connectionId left the room. */
+  left?: true
 }
 
 export type PresenceSnapshot = Record<string, unknown>
@@ -116,7 +118,7 @@ export interface ClientToServerEvents {
   'storage:subscribe': (key: string) => void
   'storage:unsubscribe': (key: string) => void
   'storage:heartbeat': () => void
-  'event:subscribe': (channel: string) => void
+  'event:subscribe': (channel: string, callback: (response: EventPublishResponse) => void) => void
   'event:unsubscribe': (channel: string) => void
   'event:publish': (data: EventPublishPayload, callback: (response: EventPublishResponse) => void) => void
   'lock:claim': (data: LockClaimPayload, callback: (response: LockClaimResponse) => void) => void

@@ -53,11 +53,20 @@ export interface ReactiveRedisDriverOptions {
    * Shared pub/sub service. When provided, the driver reuses its connections
    * instead of opening a dedicated pub/sub pair.
    */
-  pubsub?: RealtimePubSub
+  pubsub?: PubSubDriver
   /**
    * Logger instance for internal driver messages. When omitted, falls back to `console.error`.
    */
   logger?: ConsolaInstance
+}
+
+function logError(logger: ConsolaInstance | undefined, message: string, error: unknown) {
+  if (logger) {
+    logger.error(`reactiveRedisDriver: ${message}`, error)
+  }
+  else {
+    console.error(`[nuxt-realtime] reactiveRedisDriver: ${message}`, error)
+  }
 }
 
 function createRedisClient(opts: ReactiveRedisDriverOptions): Redis | Cluster {
@@ -88,10 +97,16 @@ export class RealtimePubSub implements PubSubDriver {
   private handlers = new Map<string, Set<(message: string) => void>>()
   readonly instanceId = crypto.randomUUID()
 
+  private logger?: ConsolaInstance
+
   constructor(opts: ReactiveRedisDriverOptions) {
+    this.logger = opts.logger
     this.pub = createRedisClient(opts)
     this.sub = createRedisClient(opts)
 
+    // An 'error' event with no listener would crash the process; ioredis keeps reconnecting.
+    this.pub.on('error', e => logError(opts.logger, 'publish connection error', e))
+    this.sub.on('error', e => logError(opts.logger, 'subscribe connection error', e))
     this.sub.on('message', (channel, message) => {
       const channelHandlers = this.handlers.get(channel)
       if (channelHandlers) {
@@ -110,11 +125,14 @@ export class RealtimePubSub implements PubSubDriver {
   subscribe(channel: string, handler: (message: string) => void): () => void {
     if (!this.handlers.has(channel)) {
       this.handlers.set(channel, new Set())
-      this.sub.subscribe(channel)
+      this.sub.subscribe(channel).catch(e => logError(this.logger, `failed to subscribe to ${channel}`, e))
     }
     this.handlers.get(channel)!.add(handler)
     return () => {
-      this.handlers.get(channel)?.delete(handler)
+      const set = this.handlers.get(channel)
+      if (!set?.delete(handler) || set.size) return
+      this.handlers.delete(channel)
+      this.sub.unsubscribe(channel).catch(e => logError(this.logger, `failed to unsubscribe from ${channel}`, e))
     }
   }
 
@@ -180,12 +198,7 @@ export function reactiveRedisDriver(opts: ReactiveRedisDriverOptions = {}): Driv
       for (const cb of listeners) cb(event as 'update' | 'remove', key)
     }
     catch (e) {
-      if (logger) {
-        logger.error('reactiveRedisDriver: failed to parse pub/sub message', e)
-      }
-      else {
-        console.error('[nuxt-realtime] reactiveRedisDriver: failed to parse pub/sub message', e)
-      }
+      logError(logger, 'failed to parse pub/sub message', e)
     }
   })
 

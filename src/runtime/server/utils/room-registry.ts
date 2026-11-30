@@ -14,29 +14,27 @@ const CLOSING_MUTEX_TTL_MS = 5000
  * Whether `connectionId` is currently a member of `roomId`, without joining it.
  */
 export async function isRoomMember(storage: Storage, roomId: string, connectionId: string): Promise<boolean> {
-  return storage.hasItem(`${MEMBER_PREFIX}${encodeSegment(roomId)}:${connectionId}`)
+  return storage.hasItem(`${MEMBER_PREFIX}${encodeSegment(roomId)}:${encodeSegment(connectionId)}`)
 }
 
 /**
  * Marks `connectionId` a member of `roomId`. One storage key per membership (not a shared
  * array), so joins into the same room never race on a shared read-modify-write.
  *
- * `firstMember` is determined via `claimOnce`, a real atomic compare-and-set on a CAS-capable
- * driver (e.g. Redis), so concurrent joins across server instances still report exactly one
- * winner. On the naive fallback driver this is best-effort under truly simultaneous joins,
- * same documented tradeoff as `claimLock` itself. Re-joining a room you're already in is a
- * no-op.
+ * `firstMember` is determined via `claimOnce`: exactly one winner among concurrent joins in
+ * this process, best-effort across server instances (unstorage has no compare-and-set), same
+ * tradeoff as `claimLock` itself. Re-joining a room you're already in is a no-op.
  */
 export async function joinRoom(storage: Storage, roomId: string, connectionId: string): Promise<{ alreadyMember: boolean, firstMember: boolean }> {
-  const key = `${MEMBER_PREFIX}${encodeSegment(roomId)}:${connectionId}`
+  const key = `${MEMBER_PREFIX}${encodeSegment(roomId)}:${encodeSegment(connectionId)}`
   const alreadyMember = await storage.hasItem(key)
   if (alreadyMember) {
     return { alreadyMember: true, firstMember: false }
   }
 
-  const firstMember = await claimOnce(storage, `${CREATED_MARKER_PREFIX}${roomId}`, connectionId)
+  const firstMember = await claimOnce(storage, `${CREATED_MARKER_PREFIX}${encodeSegment(roomId)}`, connectionId)
   await storage.setItem(key, true)
-  await storage.setItem(`${MEMBER_ROOMS_PREFIX}${encodeSegment(connectionId)}:${roomId}`, true)
+  await storage.setItem(`${MEMBER_ROOMS_PREFIX}${encodeSegment(connectionId)}:${encodeSegment(roomId)}`, true)
   return { alreadyMember: false, firstMember }
 }
 
@@ -53,25 +51,28 @@ export async function joinRoom(storage: Storage, roomId: string, connectionId: s
  * clear a mutually-exclusive critical section instead.
  */
 export async function leaveRoom(storage: Storage, roomId: string, connectionId: string): Promise<{ left: boolean, nowEmpty: boolean }> {
-  const key = `${MEMBER_PREFIX}${encodeSegment(roomId)}:${connectionId}`
+  const key = `${MEMBER_PREFIX}${encodeSegment(roomId)}:${encodeSegment(connectionId)}`
   const left = await storage.hasItem(key)
   if (!left) {
     return { left: false, nowEmpty: false }
   }
 
   await storage.removeItem(key)
-  await storage.removeItem(`${MEMBER_ROOMS_PREFIX}${encodeSegment(connectionId)}:${roomId}`)
+  await storage.removeItem(`${MEMBER_ROOMS_PREFIX}${encodeSegment(connectionId)}:${encodeSegment(roomId)}`)
 
-  const closingKey = `${CLOSING_PREFIX}${roomId}`
+  const closingKey = `${CLOSING_PREFIX}${encodeSegment(roomId)}`
   const wonClosingCheck = await claimOnce(storage, closingKey, connectionId, CLOSING_MUTEX_TTL_MS)
   if (!wonClosingCheck) {
     return { left: true, nowEmpty: false }
   }
   try {
     const remaining = (await storage.getKeys(`${MEMBER_PREFIX}${encodeSegment(roomId)}:`)).length
-    const nowEmpty = remaining === 0
+    // The created marker doubles as the "not yet reported" flag: a later leaver that wins the
+    // mutex after the first released it also sees zero members but finds the marker gone.
+    const markerKey = `${CREATED_MARKER_PREFIX}${encodeSegment(roomId)}`
+    const nowEmpty = remaining === 0 && await storage.hasItem(markerKey)
     if (nowEmpty) {
-      await storage.removeItem(`${CREATED_MARKER_PREFIX}${roomId}`)
+      await storage.removeItem(markerKey)
     }
     return { left: true, nowEmpty }
   }
@@ -88,5 +89,5 @@ export async function leaveRoom(storage: Storage, roomId: string, connectionId: 
 export async function getRoomsForConnection(storage: Storage, connectionId: string): Promise<string[]> {
   const prefix = `${MEMBER_ROOMS_PREFIX}${encodeSegment(connectionId)}:`
   const keys = await storage.getKeys(prefix)
-  return keys.map(k => k.slice(prefix.length))
+  return keys.map(k => decodeURIComponent(k.slice(prefix.length)))
 }

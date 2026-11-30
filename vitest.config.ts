@@ -20,5 +20,10 @@ export default defineConfig({
   test: {
     fsModuleCache: false,
     exclude: ['**/node_modules/**', '**/.git/**', '**/dist/**'],
+    projects: [
+      { extends: true, test: { name: 'client', exclude: ['**/node_modules/**', '**/.git/**', '**/dist/**', '**/*.ssr.test.ts'] } },
+      // import.meta.client is false here, so composables take their no-socket (SSR) path.
+      { extends: true, define: { 'import.meta.client': false, 'import.meta.server': true }, test: { name: 'ssr', include: ['**/*.ssr.test.ts'] } },
+    ],
   },
 })

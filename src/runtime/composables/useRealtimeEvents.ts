@@ -1,6 +1,7 @@
-import { onUnmounted } from 'vue'
+import { onScopeDispose } from 'vue'
 import { useNuxtApp } from '#app'
 import type { EventPublishResponse } from '../types'
+import { useRealtimeLogger } from './useRealtimeLogger'
 
 export interface UseRealtimeEventsPublishOptions {
   /**
@@ -146,6 +147,7 @@ export function useRealtimeEvents<TEventMap = Record<string, unknown>>(
   options: UseRealtimeEventsOptions = {},
 ): UseRealtimeEventsReturn<TEventMap> {
   const socket = import.meta.client ? useNuxtApp().$realtimeSocket : null
+  const logger = import.meta.client ? useRealtimeLogger() : null
 
   const { publishTimeout = 5000, middleware = [] } = options
 
@@ -173,8 +175,21 @@ export function useRealtimeEvents<TEventMap = Record<string, unknown>>(
     })
   }
 
+  // A denied subscription would otherwise fail silently: the server just never sends the events.
+  const subscribeOnServer = (channel: string) => {
+    socket!.timeout(publishTimeout).emit('event:subscribe', channel, (err: Error | null, response?: EventPublishResponse) => {
+      if (err || !response?.success) logger?.error(`Failed to subscribe to "${channel}":`, err || response?.error)
+    })
+  }
+
+  // Socket.IO rooms don't survive a reconnect, so every subscription has to be redone.
+  const resubscribeAll = () => {
+    for (const channel of subscriptions.keys()) subscribeOnServer(channel)
+  }
+
   if (socket) {
     socket.on('event:received', handleEventReceived)
+    socket.on('connect', resubscribeAll)
   }
 
   const subscribe = <K extends string & (keyof TEventMap | `${string}:*` | '*')>(
@@ -198,7 +213,7 @@ export function useRealtimeEvents<TEventMap = Record<string, unknown>>(
     channelSubs.add(cb)
 
     if (isFirstSubscription) {
-      socket.emit('event:subscribe', channel)
+      subscribeOnServer(channel)
     }
 
     return () => {
@@ -252,10 +267,11 @@ export function useRealtimeEvents<TEventMap = Record<string, unknown>>(
     }
   }
 
-  onUnmounted(() => {
+  onScopeDispose(() => {
     if (!socket) return
 
     socket.off('event:received', handleEventReceived)
+    socket.off('connect', resubscribeAll)
 
     for (const channel of subscriptions.keys()) {
       socket.emit('event:unsubscribe', channel)

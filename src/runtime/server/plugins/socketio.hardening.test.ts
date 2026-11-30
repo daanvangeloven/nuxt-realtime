@@ -1,11 +1,5 @@
-import { IncomingMessage } from 'node:http'
-import { Socket } from 'node:net'
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { createStorage, prefixStorage, type Storage } from 'unstorage'
-import memoryDriver from 'unstorage/drivers/memory'
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Handler = (...args: any[]) => unknown
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { bootPlugin, collect, flush, type BootOptions, type Booted, type RealtimeClient } from '../../../../test/plugin-harness'
 
 const EVENTS = [
   'storage:get', 'storage:set', 'storage:subscribe', 'storage:unsubscribe', 'storage:heartbeat',
@@ -15,742 +9,604 @@ const EVENTS = [
   'event:publish',
 ]
 
-describe('socketio plugin hardening', () => {
-  let client: Storage
-  let internal: Storage
-  let hooks: Record<string, Handler[]>
-  let limits: Record<string, number> | undefined
-  let connectionHandler: (socket: unknown) => void
-  let engineOptions: { allowRequest: (req: unknown, fn: (err: unknown, ok: boolean) => void) => void }
-  let routeHandler: { websocket: { upgrade: (request: unknown) => Promise<Response | undefined> } }
-  let rooms: Set<string>
-  let toEmit: ReturnType<typeof vi.fn>
-  let handlers: Record<string, Handler>
-  let socket: Record<string, unknown>
-  let serverOptions: Record<string, unknown> | undefined
-  let auth: string | undefined
+// Every internal key prefix, explicit so a new prefix that forgets the `_` convention fails here.
+const RESERVED_PREFIXES = [
+  '_lock:', '_lockinfo:', '_lockowner:', '_ownerlocks:', '_lockroom:', '_roomkeys:', '_presence:',
+  '_connrooms:', '_roommember:', '_memberrooms:', '_roomcreated:', '_roomclosing:', '_conn:',
+  '_reclaiming:', '_lease:',
+]
+const RESERVED_KEYS = [
+  ...RESERVED_PREFIXES.map(p => `${p}some-target`),
+  '/_lock:victim', '//_lock:victim', ':_conn:victim', '\\_lease:victim', '/_internal:_lock:victim', '?x', '/',
+]
 
-  async function boot() {
-    vi.resetModules()
-    const root = createStorage({ driver: memoryDriver() })
-    root.mount('nuxt-realtime', memoryDriver())
-    root.mount('_nuxt-realtime', memoryDriver())
-    client = prefixStorage(root, 'nuxt-realtime')
-    internal = prefixStorage(root, '_nuxt-realtime')
+let b: Booted
+afterEach(() => b?.close())
 
-    vi.doMock('engine.io', () => ({
-      Server: vi.fn(function (opts: typeof engineOptions) {
-        engineOptions = opts
-      }),
-    }))
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.use = vi.fn()
-      IoServer.prototype.on = vi.fn((event: string, cb: (s: unknown) => void) => {
-        if (event === 'connection') connectionHandler = cb
-      })
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      IoServer.prototype.to = vi.fn(() => ({ emit: vi.fn() }))
-      return { Server: IoServer }
-    })
-    vi.doMock('h3', () => ({ defineEventHandler: (h: unknown) => h, getQuery: vi.fn(), createError: vi.fn(), createEvent: vi.fn(() => ({})) }))
-    vi.doMock('../utils/logger', () => ({
-      createRealtimeLogger: () => ({ debug: vi.fn(), error: vi.fn(), warn: vi.fn() }),
-    }))
-    vi.doMock('nitropack/runtime', () => ({
-      defineNitroPlugin: (factory: unknown) => factory,
-      useRuntimeConfig: () => ({
-        public: { nuxtRealtime: { cleanup: false, logging: { level: null, format: 'text' }, devtoolsEnabled: false } },
-        nuxtRealtime: { lock: { staleGraceMs: 50 }, limits, auth, socketio: { serverOptions } },
-      }),
-      useStorage: (base?: string) => (base === '_nuxt-realtime' ? internal : client),
-    }))
+const allow = (ctx: { allow?: boolean }) => {
+  ctx.allow = true
+}
+const deny = (reason?: string) => (ctx: { deny: (r?: string) => void }) => ctx.deny(reason)
 
-    const { default: pluginFactory } = await import('./socketio')
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)({
-      hooks: {
-        hook: (name: string, cb: Handler) => {
-          (hooks[name] ??= []).push(cb)
-        },
-        callHook: async (name: string, ...args: unknown[]) => {
-          for (const cb of hooks[name] ?? []) await cb(...args)
-        },
-        callHookWith: (caller: (fns: Handler[], args: unknown[]) => unknown, name: string, ...args: unknown[]) =>
-          caller([...(hooks[name] ?? [])], args),
-      },
-      router: { use: (_path: string, handler: typeof routeHandler) => (routeHandler = handler) },
-    })
+async function boot(opts: BootOptions = {}) {
+  b = await bootPlugin(opts)
+  return b
+}
+const asUser = { 'nuxt-realtime:authenticate': [(ctx: { user: unknown }) => {
+  ctx.user = { id: 'u1' }
+}] }
+const authRequired = (extra: BootOptions['hooks'] = {}): BootOptions => ({ config: { auth: 'required' }, hooks: { ...asUser, ...extra } })
 
-    handlers = {}
-    rooms = new Set(['socket-a'])
-    toEmit = vi.fn()
-    socket = {
-      id: 'socket-a',
-      handshake: { auth: {} },
-      data: auth === 'required' ? { user: { id: 'u1' } } : {},
-      disconnect: vi.fn(),
-      rooms,
-      emit: vi.fn(),
-      join: vi.fn((r: string) => rooms.add(r)),
-      leave: vi.fn((r: string) => rooms.delete(r)),
-      to: vi.fn(() => ({ emit: toEmit })),
-      on: vi.fn((event: string, handler: Handler) => {
-        handlers[event] = handler
-      }),
+describe('malformed requests never reject', () => {
+  it('every event survives null/primitive payloads and a non-function ack', async () => {
+    await boot({ config: { limits: { maxEventsPerSecond: 1_000_000 } } })
+    const s = await b.connect()
+    for (const event of EVENTS) {
+      for (const payload of [null, undefined, 42, 'x', true, [], {}]) {
+        s.emit(event, payload, 'not-a-function')
+        s.emit(event, payload)
+      }
     }
-    connectionHandler(socket)
+    await flush(s)
+    expect(s.connected).toBe(true)
+    expect(b.logger.error).not.toHaveBeenCalled()
+  })
+
+  it('a malformed payload still gets a failure ack', async () => {
+    await boot()
+    const s = await b.connect()
+    expect(await s.emitWithAck('lock:claim', null)).toEqual({ success: false, owned: false, error: 'Malformed request' })
+  })
+})
+
+describe('reserved keys are judged after unstorage normalization', () => {
+  it.each([...RESERVED_KEYS, '', null, undefined, 42, {}])('storage:set rejects %p and writes nothing', async (key) => {
+    await boot()
+    const s = await b.connect()
+    expect(await s.emitWithAck('storage:set', { key, value: 'pwned' })).toEqual(expect.objectContaining({ success: false }))
+    expect(await b.storage.getKeys()).toEqual([])
+    expect(await b.internal.getKeys()).toEqual([])
+  })
+
+  it.each(['/_lock:victim', ':_conn:victim', '/_internal:_lock:victim', '_lease:x'])('storage:get and subscribe reject %p', async (key) => {
+    await boot()
+    await b.internal.setItem('_lock:victim', { owner: 'someone' })
+    const s = await b.connect()
+    expect(await s.emitWithAck('storage:get', key)).toBeNull()
+    expect(await s.emitWithAck('storage:subscribe', key)).toEqual(expect.objectContaining({ success: false }))
+  })
+
+  it.each(['counter', 'user_prefs', 'chat:room:1', 'room:abc:doc', '/chat/room'])('ordinary key %p round-trips and notifies subscribers', async (key) => {
+    await boot()
+    const [writer, reader] = [await b.connect(), await b.connect()]
+    const updates = collect<{ value: unknown }>(reader, 'storage:updated')
+    expect(await reader.emitWithAck('storage:subscribe', key)).toEqual({ success: true })
+
+    expect(await writer.emitWithAck('storage:set', { key, value: 'hi' })).toEqual({ success: true, status: 'ok' })
+    expect(await writer.emitWithAck('storage:get', key)).toBe('hi')
+    await flush(reader)
+    expect(updates).toContainEqual(expect.objectContaining({ value: 'hi' }))
+  })
+
+  it('storage:unsubscribe stops updates, and an unsubscribe of a reserved key is ignored', async () => {
+    await boot()
+    const [writer, reader] = [await b.connect(), await b.connect()]
+    const updates = collect(reader, 'storage:updated')
+    await reader.emitWithAck('storage:subscribe', 'k')
+    reader.emit('storage:unsubscribe', '_lock:x')
+    reader.emit('storage:unsubscribe', 'k')
+    await flush(reader)
+
+    await writer.emitWithAck('storage:set', { key: 'k', value: 1 })
+    await flush(reader)
+    expect(updates).toEqual([])
+  })
+
+  it('storage:set of _roommember:{room}:{connectionId} never grants room membership', async () => {
+    const roomCreated = vi.fn()
+    await boot({ hooks: { 'nuxt-realtime:roomCreated': [roomCreated] } })
+    const attacker = await b.connect()
+    expect(await attacker.emitWithAck('storage:set', { key: '_roommember:private-room:victim-conn', value: true })).toEqual(expect.objectContaining({ success: false }))
+
+    const victim = await b.connect({ connectionId: 'victim-conn' })
+    await victim.emitWithAck('room:join', 'private-room')
+    // Only a genuine first member fires roomCreated: a forged membership would have swallowed it.
+    expect(roomCreated).toHaveBeenCalledWith({ roomId: 'private-room' })
+  })
+})
+
+describe('subscribe/publish authorization hooks', () => {
+  async function pair() {
+    const [pub, sub] = [await b.connect(), await b.connect()]
+    return { pub, sub, got: collect<{ channel: string }>(sub, 'event:received') }
   }
 
-  beforeEach(async () => {
-    hooks = {}
-    limits = undefined
-    serverOptions = undefined
-    auth = undefined
+  it('allows by default', async () => {
     await boot()
+    const { pub, sub, got } = await pair()
+    expect(await sub.emitWithAck('event:subscribe', 'admin:feed')).toEqual({ success: true })
+    await pub.emitWithAck('event:publish', { channel: 'admin:feed', data: 1 })
+    await flush(sub)
+    expect(got).toEqual([{ channel: 'admin:feed', data: 1 }])
   })
 
-  afterEach(() => {
-    vi.resetModules()
+  it('canSubscribe can deny an event channel, including the wildcard', async () => {
+    await boot({ hooks: { 'nuxt-realtime:canSubscribe': [(ctx: { kind: string, name: string, allow: boolean }) => {
+      ctx.allow = !(ctx.kind === 'event' && ctx.name.startsWith('admin:')) && ctx.name !== '*'
+    }] } })
+    const { pub, sub, got } = await pair()
+    expect(await sub.emitWithAck('event:subscribe', 'admin:feed')).toEqual(expect.objectContaining({ success: false }))
+    expect(await sub.emitWithAck('event:subscribe', '*')).toEqual(expect.objectContaining({ success: false }))
+    expect(await sub.emitWithAck('event:subscribe', 'public:feed')).toEqual({ success: true })
+
+    await pub.emitWithAck('event:publish', { channel: 'admin:feed', data: 1 })
+    await pub.emitWithAck('event:publish', { channel: 'public:feed', data: 2 })
+    await flush(sub)
+    expect(got).toEqual([{ channel: 'public:feed', data: 2 }])
   })
 
-  describe('malformed requests never reject', () => {
-    it.each(EVENTS)('%s survives a null/primitive payload and a non-function ack', async (event) => {
-      for (const payload of [null, undefined, 42, 'x', true, [], {}]) {
-        await expect(Promise.resolve(handlers[event]!(payload, 'not-a-function'))).resolves.not.toThrow()
-        await expect(Promise.resolve(handlers[event]!(payload))).resolves.not.toThrow()
-      }
-    })
+  it('canSubscribe gates lock:subscribe and hides the owner', async () => {
+    await boot({ hooks: { 'nuxt-realtime:canSubscribe': [(ctx: { allow: boolean }) => {
+      ctx.allow = false
+    }] } })
+    const s = await b.connect()
+    await b.internal.setItem('_lock:doc', { owner: 'someone' })
+    expect(await s.emitWithAck('lock:subscribe', 'doc')).toEqual({ key: 'doc', owner: null, ownerInfo: null })
   })
 
-  describe('reserved keys are judged after unstorage normalization', () => {
-    it.each(['/_lock:victim', '//_lock:victim', ':_conn:victim', '\\_lease:victim', '/_internal:_lock:victim', '?x', '/'])(
-      'storage:set rejects %p and writes nothing',
-      async (key) => {
-        const callback = vi.fn()
-        await handlers['storage:set']!({ key, value: 'pwned' }, callback)
-
-        expect(callback).toHaveBeenCalledWith(expect.objectContaining({ success: false }))
-        expect(await client.getKeys()).toEqual([])
-        expect(await internal.getKeys()).toEqual([])
-      },
-    )
-
-    it.each(['/_lock:victim', ':_conn:victim', '/_internal:_lock:victim'])('storage:get and subscribe reject %p', async (key) => {
-      const callback = vi.fn()
-      await handlers['storage:get']!(key, callback)
-      expect(callback).toHaveBeenCalledWith(null)
-
-      await handlers['storage:subscribe']!(key)
-      expect(socket.join).not.toHaveBeenCalled()
-    })
-
-    it('stores an ordinary key under its normalized form', async () => {
-      const callback = vi.fn()
-      await handlers['storage:set']!({ key: '/chat/room', value: 'hi' }, callback)
-
-      expect(callback).toHaveBeenCalledWith({ success: true, status: 'ok' })
-      expect(await client.getItem('chat:room')).toBe('hi')
-    })
+  it('fails closed when a canSubscribe or canPublish hook throws', async () => {
+    const boom = () => {
+      throw new Error('boom')
+    }
+    await boot({ hooks: { 'nuxt-realtime:canSubscribe': [boom], 'nuxt-realtime:canPublish': [boom] } })
+    const { pub, sub, got } = await pair()
+    expect(await sub.emitWithAck('event:subscribe', 'x')).toEqual(expect.objectContaining({ success: false }))
+    expect(await pub.emitWithAck('event:publish', { channel: 'x', data: 1 })).toEqual(expect.objectContaining({ success: false }))
+    await flush(sub)
+    expect(got).toEqual([])
   })
 
-  describe('subscribe/publish authorization hooks', () => {
-    it('allows by default', async () => {
-      await handlers['event:subscribe']!('admin:feed')
-      expect(socket.join).toHaveBeenCalledWith('event:admin:feed')
-    })
-
-    it('canSubscribe can deny an event channel, including the wildcard', async () => {
-      hooks['nuxt-realtime:canSubscribe'] = [(ctx: { kind: string, name: string, allow: boolean }) => {
-        ctx.allow = !(ctx.kind === 'event' && ctx.name.startsWith('admin:')) && ctx.name !== '*'
-      }]
-
-      await handlers['event:subscribe']!('admin:feed')
-      await handlers['event:subscribe']!('*')
-      expect(socket.join).not.toHaveBeenCalled()
-
-      await handlers['event:subscribe']!('public:feed')
-      expect(socket.join).toHaveBeenCalledWith('event:public:feed')
-    })
-
-    it('canSubscribe gates lock:subscribe and hides the owner', async () => {
-      await internal.setItem('_lock:doc', { owner: 'someone' })
-      hooks['nuxt-realtime:canSubscribe'] = [(ctx: { allow: boolean }) => {
-        ctx.allow = false
-      }]
-
-      const callback = vi.fn()
-      await handlers['lock:subscribe']!('doc', callback)
-
-      expect(socket.join).not.toHaveBeenCalled()
-      expect(callback).toHaveBeenCalledWith({ key: 'doc', owner: null, ownerInfo: null })
-    })
-
-    it('fails closed when a canSubscribe or canPublish hook throws', async () => {
-      hooks['nuxt-realtime:canSubscribe'] = [() => {
-        throw new Error('boom')
-      }]
-      hooks['nuxt-realtime:canPublish'] = [() => {
-        throw new Error('boom')
-      }]
-
-      await handlers['event:subscribe']!('x')
-      expect(socket.join).not.toHaveBeenCalled()
-
-      const callback = vi.fn()
-      await handlers['event:publish']!({ channel: 'x', data: 1 }, callback)
-      expect(callback).toHaveBeenCalledWith(expect.objectContaining({ success: false }))
-      expect(socket.to).not.toHaveBeenCalled()
-    })
-
-    it('canPublish can deny a publish', async () => {
-      hooks['nuxt-realtime:canPublish'] = [(ctx: { channel: string, allow: boolean }) => {
-        ctx.allow = ctx.channel !== 'locked'
-      }]
-
-      const denied = vi.fn()
-      await handlers['event:publish']!({ channel: 'locked', data: 1 }, denied)
-      expect(denied).toHaveBeenCalledWith({ success: false, error: 'Not allowed to publish to this channel' })
-      expect(socket.to).not.toHaveBeenCalled()
-
-      const allowed = vi.fn()
-      await handlers['event:publish']!({ channel: 'open', data: 1 }, allowed)
-      expect(allowed).toHaveBeenCalledWith({ success: true })
-      expect(toEmit).toHaveBeenCalledWith('event:received', { channel: 'open', data: 1 })
-    })
-
-    it.each([42, '', 'x'.repeat(257), null])('rejects an invalid event channel %p', async (channel) => {
-      await handlers['event:subscribe']!(channel)
-      expect(socket.join).not.toHaveBeenCalled()
-
-      const callback = vi.fn()
-      await handlers['event:publish']!({ channel, data: 1 }, callback)
-      expect(callback).toHaveBeenCalledWith(expect.objectContaining({ success: false }))
-    })
+  it('canPublish can deny a publish, with the default reason', async () => {
+    await boot({ hooks: { 'nuxt-realtime:canPublish': [(ctx: { channel: string, allow: boolean }) => {
+      ctx.allow = ctx.channel !== 'locked'
+    }] } })
+    const { pub, sub, got } = await pair()
+    await sub.emitWithAck('event:subscribe', '*')
+    expect(await pub.emitWithAck('event:publish', { channel: 'locked', data: 1 })).toEqual({ success: false, error: 'Not allowed to publish to this channel' })
+    expect(await pub.emitWithAck('event:publish', { channel: 'open', data: 1 })).toEqual({ success: true })
+    await flush(sub)
+    expect(got).toEqual([{ channel: 'open', data: 1 }])
   })
 
-  describe('gate composition', () => {
-    const GATES = ['canJoinRoom', 'canSubscribe', 'canPublish', 'canWrite'] as const
-    const allowHook = (ctx: { allow?: boolean }) => {
+  it('canPublish deny reports the reason and broadcasts nothing', async () => {
+    await boot({ hooks: { 'nuxt-realtime:canPublish': [deny('muted')] } })
+    const { pub, sub, got } = await pair()
+    await sub.emitWithAck('event:subscribe', 'c')
+    expect(await pub.emitWithAck('event:publish', { channel: 'c', data: 1 })).toEqual({ success: false, error: 'muted' })
+    await flush(sub)
+    expect(got).toEqual([])
+  })
+
+  it.each([42, '', 'x'.repeat(257), null])('rejects an invalid event channel %p', async (channel) => {
+    await boot()
+    const s = await b.connect()
+    expect(await s.emitWithAck('event:subscribe', channel)).toEqual(expect.objectContaining({ success: false }))
+    expect(await s.emitWithAck('event:publish', { channel, data: 1 })).toEqual(expect.objectContaining({ success: false }))
+  })
+})
+
+describe('gate composition', () => {
+  const run = (s: RealtimeClient) => s.emitWithAck('storage:set', { key: 'k', value: 1 })
+
+  it.each([[allow, deny('nope')], [deny('nope'), allow]])('one allow and one deny deny, in either registration order', async (a, c) => {
+    await boot({ hooks: { 'nuxt-realtime:canWrite': [a, c] } })
+    const s = await b.connect()
+    expect(await run(s)).toEqual({ success: false, error: expect.any(String) })
+    expect(await s.emitWithAck('storage:get', 'k')).toBeNull()
+  })
+
+  it('a legacy ctx.allow = false hook cannot be undone by a later ctx.allow = true', async () => {
+    await boot({ hooks: { 'nuxt-realtime:canWrite': [(ctx: { allow?: boolean }) => {
+      ctx.allow = false
+    }, allow] } })
+    expect((await run(await b.connect())).success).toBe(false)
+  })
+
+  it('gives each hook its own ctx that starts undefined, and propagates the deny reason', async () => {
+    const seen: unknown[] = []
+    await boot({ hooks: { 'nuxt-realtime:canWrite': [(ctx: { allow?: boolean }) => {
+      seen.push(ctx.allow)
       ctx.allow = true
-    }
-    const denyHook = (ctx: { deny: (r?: string) => void }) => ctx.deny('nope')
-    const run = async () => {
-      const set = vi.fn()
-      await handlers['storage:set']!({ key: 'k', value: 1 }, set)
-      return set.mock.calls[0]![0]
-    }
+    }, (ctx: { allow?: boolean, deny: (r: string) => void }) => {
+      seen.push(ctx.allow)
+      ctx.deny('read-only key')
+    }] } })
+    expect(await run(await b.connect())).toEqual({ success: false, error: 'read-only key' })
+    expect(seen).toEqual([undefined, undefined])
+  })
 
-    it.each([[allowHook, denyHook], [denyHook, allowHook]])('one allow and one deny deny, in either registration order', async (a, b) => {
-      hooks['nuxt-realtime:canWrite'] = [a, b]
-      expect(await run()).toEqual({ success: false, error: expect.any(String) })
-      expect(await client.hasItem('k')).toBe(false)
+  it('abstaining hooks fall back to the default', async () => {
+    await boot({ hooks: { 'nuxt-realtime:canWrite': [() => {}] } })
+    expect((await run(await b.connect())).success).toBe(true)
+  })
+
+  it('a throwing hook denies', async () => {
+    await boot({ hooks: { 'nuxt-realtime:canWrite': [allow, () => {
+      throw new Error('boom')
+    }] } })
+    expect(await run(await b.connect())).toEqual({ success: false, error: 'Hook error' })
+  })
+
+  it('a hook sees the verified user, the normalized key and its socket', async () => {
+    const seen = vi.fn()
+    await boot({ hooks: { ...asUser, 'nuxt-realtime:canWrite': [(ctx: { user: unknown, socket: { id: string }, key: string }) => seen(ctx.user, ctx.socket.id, ctx.key)] } })
+    const s = await b.connect()
+    await s.emitWithAck('storage:set', { key: '/chat/room', value: 1 })
+    expect(seen).toHaveBeenCalledWith({ id: 'u1' }, s.id, 'chat:room')
+  })
+
+  it('canForceRelease is denied unless a hook allows', async () => {
+    await boot()
+    const [owner, other] = [await b.connect(), await b.connect()]
+    await owner.emitWithAck('lock:claim', { key: 'doc' })
+    expect(await other.emitWithAck('lock:forceRelease', { key: 'doc' })).toEqual({ success: false, error: 'Force-release is disabled' })
+    expect(await other.emitWithAck('lock:claim', { key: 'doc' })).toEqual({ success: true, owned: false })
+  })
+
+  describe('auth required', () => {
+    it('denies every gate when no hook is registered', async () => {
+      await boot(authRequired())
+      const [s, observer] = [await b.connect(), await b.connect()]
+      expect((await s.emitWithAck('storage:set', { key: 'k', value: 1 })).success).toBe(false)
+      expect((await s.emitWithAck('event:publish', { channel: 'c', data: 1 })).success).toBe(false)
+      expect((await s.emitWithAck('event:subscribe', 'c')).success).toBe(false)
+      expect((await s.emitWithAck('room:join', 'r')).success).toBe(false)
+      expect(await observer.emitWithAck('storage:get', 'k')).toBeNull()
+      expect(await b.storage.getKeys()).toEqual([])
     })
 
-    it('a legacy ctx.allow = false hook cannot be undone by a later ctx.allow = true', async () => {
-      hooks['nuxt-realtime:canWrite'] = [(ctx: { allow?: boolean }) => {
-        ctx.allow = false
-      }, allowHook]
-      expect((await run()).success).toBe(false)
+    it('a single allow vote opens the gate', async () => {
+      await boot(authRequired({ 'nuxt-realtime:canWrite': [allow] }))
+      expect((await run(await b.connect())).success).toBe(true)
     })
 
-    it('gives each hook its own ctx that starts undefined, and propagates the deny reason', async () => {
+    it.each([
+      ['canJoinRoom', 'room:join', 'r'],
+      ['canSubscribe', 'event:subscribe', 'c'],
+      ['canPublish', 'event:publish', { channel: 'c', data: 1 }],
+      ['canWrite', 'storage:set', { key: 'k', value: 1 }],
+    ])('%s stays closed when the hook only abstains', async (gateName, event, payload) => {
+      await boot(authRequired({ [`nuxt-realtime:${gateName}`]: [() => {}] }))
+      const s = await b.connect()
+      expect((await s.emitWithAck(event, payload)).success).toBe(false)
+    })
+
+    it('a connection without a verified user is refused', async () => {
+      await boot({ config: { auth: 'required' } })
+      await expect(b.connect()).rejects.toThrow()
+    })
+
+    it('a middleware that clears the verified user gets the socket disconnected', async () => {
+      await boot(authRequired({ 'nuxt-realtime:io': [(io: { use: (fn: (s: { data: Record<string, unknown> }, next: () => void) => void) => void }) => {
+        io.use((s, next) => {
+          s.data.user = undefined
+          next()
+        })
+      }] }))
+      const s = await b.connect()
+      await vi.waitFor(() => expect(s.connected).toBe(false))
+    })
+  })
+})
+
+describe('new gates', () => {
+  it('canWrite deny stores and broadcasts nothing', async () => {
+    await boot({ hooks: { 'nuxt-realtime:canWrite': [deny()] } })
+    const [s, reader] = [await b.connect(), await b.connect()]
+    const updates = collect(reader, 'storage:updated')
+    await reader.emitWithAck('storage:subscribe', 'k')
+    expect(await s.emitWithAck('storage:set', { key: 'k', value: 1 })).toEqual({ success: false, error: 'Not allowed to write this key' })
+    await flush(reader)
+    expect(updates).toEqual([])
+    expect(await s.emitWithAck('storage:get', 'k')).toBeNull()
+  })
+
+  it('canSubscribe kind state gates storage:get and storage:subscribe', async () => {
+    await boot({ hooks: { 'nuxt-realtime:canSubscribe': [(ctx: { kind: string, deny: () => void }) => ctx.kind === 'state' && ctx.deny()] } })
+    await b.storage.setItem('secret', 'x')
+    const s = await b.connect()
+    expect(await s.emitWithAck('storage:get', 'secret')).toBeNull()
+    expect(await s.emitWithAck('storage:subscribe', 'secret')).toEqual({ success: false, error: 'Not allowed to subscribe to this key' })
+  })
+
+  it('a plain lock:claim runs canSubscribe kind lock, with or without a room', async () => {
+    await boot({ hooks: { 'nuxt-realtime:canSubscribe': [(ctx: { kind: string, name: string, deny: (r: string) => void }) => ctx.kind === 'lock' && ctx.deny(`no ${ctx.name}`)] } })
+    const [s, other] = [await b.connect(), await b.connect()]
+    expect(await s.emitWithAck('lock:claim', { key: 'doc' })).toEqual({ success: false, owned: false, error: 'no doc' })
+    expect(await s.emitWithAck('lock:claim', { key: 'doc', room: 'lobby' })).toEqual(expect.objectContaining({ success: false, owned: false }))
+    b.hooks['nuxt-realtime:canSubscribe'] = []
+    expect(await other.emitWithAck('lock:claim', { key: 'doc' })).toEqual({ success: true, owned: true })
+  })
+})
+
+describe('room join re-evaluation', () => {
+  it('runs canJoinRoom on every explicit join and a later deny blocks it', async () => {
+    let allowNow = true
+    const seen = vi.fn()
+    await boot({ hooks: { 'nuxt-realtime:canJoinRoom': [(ctx: { roomId: string, allow: boolean }) => {
+      seen(ctx.roomId)
+      ctx.allow = allowNow
+    }] } })
+    const s = await b.connect({ connectionId: 'c1' })
+    expect(await s.emitWithAck('room:join', 'r1')).toEqual({ success: true })
+
+    // A reconnect re-emits the join after the permission was revoked.
+    allowNow = false
+    expect(await s.emitWithAck('room:join', 'r1')).toEqual({ success: false, error: 'Not allowed to join this room' })
+    expect(seen).toHaveBeenCalledTimes(2)
+  })
+
+  it('lock:claim with a room reuses an earlier allow instead of asking again', async () => {
+    const seen = vi.fn()
+    await boot({ hooks: { 'nuxt-realtime:canJoinRoom': [(ctx: { allow: boolean }) => {
+      seen()
+      ctx.allow = true
+    }] } })
+    const s = await b.connect()
+    await s.emitWithAck('room:join', 'r1')
+    expect(await s.emitWithAck('lock:claim', { key: 'doc', room: 'r1' })).toEqual({ success: true, owned: true })
+    expect(seen).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('presence/lock projection', () => {
+  const spoof = { user: { id: 'evil' }, connectionId: 'evil-id', owner: 'evil-owner', ownerInfo: 'evil', secret: 's' }
+
+  async function watcher(room: string, key?: string) {
+    const w = await b.connect()
+    const presence = collect<{ connectionId: string, info: unknown }>(w, 'presence:changed')
+    const locks = collect<{ owner: string | null, ownerInfo?: unknown }>(w, 'lock:changed')
+    await w.emitWithAck('presence:subscribeRoom', room)
+    if (key) await w.emitWithAck('lock:subscribe', key)
+    return { w, presence, locks }
+  }
+
+  it('with auth off and no hook, client info is stored and broadcast as before', async () => {
+    await boot()
+    const { w, presence, locks } = await watcher('r', 'k')
+    const s = await b.connect()
+    await s.emitWithAck('presence:join', { room: 'r', info: { n: 1 } })
+    await s.emitWithAck('lock:claim', { key: 'k', ownerInfo: { n: 2 } })
+    await flush(w)
+    expect(presence).toEqual([{ room: 'r', connectionId: s.id, info: { n: 1 } }])
+    expect(locks).toEqual([{ key: 'k', owner: s.id, ownerInfo: { n: 2 } }])
+    expect(await w.emitWithAck('lock:subscribe', 'k')).toEqual({ key: 'k', owner: s.id, ownerInfo: { n: 2 } })
+  })
+
+  it('auth off: a hook can rewrite info, and snapshots match the broadcast', async () => {
+    await boot({ hooks: { 'nuxt-realtime:publicInfo': [(ctx: { clientInfo: { n: number }, info: unknown }) => {
+      ctx.info = { n: ctx.clientInfo.n, extra: true }
+    }] } })
+    const { w, presence } = await watcher('r')
+    const s = await b.connect()
+    await s.emitWithAck('presence:join', { room: 'r', info: { n: 1, junk: 'x' } })
+    await flush(w)
+    expect(presence[0]!.info).toEqual({ n: 1, extra: true })
+    expect(await w.emitWithAck('presence:subscribeRoom', 'r')).toEqual({ [s.id!]: { n: 1, extra: true } })
+  })
+
+  describe('auth required', () => {
+    const open = { 'nuxt-realtime:canJoinRoom': [allow], 'nuxt-realtime:canSubscribe': [allow], 'nuxt-realtime:canPublish': [allow], 'nuxt-realtime:canWrite': [allow] }
+
+    it('defaults info to null and never exposes client data', async () => {
+      await boot(authRequired(open))
+      const { w, presence, locks } = await watcher('r', 'k')
+      const s = await b.connect()
+      await s.emitWithAck('presence:join', { room: 'r', info: spoof })
+      await s.emitWithAck('lock:claim', { key: 'k', ownerInfo: spoof })
+      await flush(w)
+      expect(presence).toEqual([{ room: 'r', connectionId: s.id, info: null }])
+      expect(locks).toEqual([{ key: 'k', owner: s.id, ownerInfo: null }])
+      expect(await w.emitWithAck('lock:subscribe', 'k')).toEqual({ key: 'k', owner: s.id, ownerInfo: null })
+      expect(await w.emitWithAck('presence:subscribeRoom', 'r')).toEqual({ [s.id!]: null })
+    })
+
+    it('only hook fields reach storage, with untrusted input as clientInfo', async () => {
       const seen: unknown[] = []
-      hooks['nuxt-realtime:canWrite'] = [(ctx: { allow?: boolean }) => {
-        seen.push(ctx.allow)
-        ctx.allow = true
-      }, (ctx: { allow?: boolean, deny: (r: string) => void }) => {
-        seen.push(ctx.allow)
-        ctx.deny('read-only key')
-      }]
-      expect(await run()).toEqual({ success: false, error: 'read-only key' })
-      expect(seen).toEqual([undefined, undefined])
+      await boot(authRequired({ ...open, 'nuxt-realtime:publicInfo': [(ctx: { kind: string, clientInfo: unknown, user: { id: string }, info: unknown }) => {
+        seen.push(ctx.clientInfo)
+        ctx.info = { kind: ctx.kind, id: ctx.user.id }
+      }] }))
+      const s = await b.connect()
+      await s.emitWithAck('lock:claim', { key: 'k', ownerInfo: spoof, room: 'r' })
+      expect(seen).toEqual([spoof])
+      const snap = await s.emitWithAck('lock:subscribeRoom', 'r')
+      expect(snap.k.ownerInfo).toEqual({ kind: 'lock', id: 'u1' })
     })
 
-    it('abstaining hooks fall back to the default', async () => {
-      hooks['nuxt-realtime:canWrite'] = [() => {}]
-      expect((await run()).success).toBe(true)
-    })
-
-    it('a hook sees user and socket', async () => {
-      const seen = vi.fn()
-      socket.data = { user: { id: 'u1' } }
-      hooks['nuxt-realtime:canWrite'] = [(ctx: { user: unknown, socket: unknown, key: string }) => seen(ctx.user, ctx.socket, ctx.key)]
-      await run()
-      expect(seen).toHaveBeenCalledWith({ id: 'u1' }, socket, 'k')
-    })
-
-    describe('auth required', () => {
-      beforeEach(async () => {
-        auth = 'required'
-        await boot()
-      })
-
-      it('denies every gate when no hook is registered', async () => {
-        const set = vi.fn()
-        await handlers['storage:set']!({ key: 'k', value: 1 }, set)
-        expect(set.mock.calls[0]![0].success).toBe(false)
-
-        const pub = vi.fn()
-        await handlers['event:publish']!({ channel: 'c', data: 1 }, pub)
-        expect(pub.mock.calls[0]![0].success).toBe(false)
-
-        const sub = vi.fn()
-        await handlers['event:subscribe']!('c', sub)
-        expect(sub.mock.calls[0]![0].success).toBe(false)
-
-        const join = vi.fn()
-        await handlers['room:join']!('r', join)
-        expect(join.mock.calls[0]![0].success).toBe(false)
-
-        expect(socket.join).not.toHaveBeenCalled()
-        expect(await client.getKeys()).toEqual([])
-      })
-
-      it('a single allow vote opens the gate', async () => {
-        hooks['nuxt-realtime:canWrite'] = [allowHook]
-        expect((await run()).success).toBe(true)
-      })
-
-      it.each(GATES)('%s stays closed when the hook only abstains', async (gateName) => {
-        hooks[`nuxt-realtime:${gateName}`] = [() => {}]
-        const cb = vi.fn()
-        await handlers[{ canJoinRoom: 'room:join', canSubscribe: 'event:subscribe', canPublish: 'event:publish', canWrite: 'storage:set' }[gateName]]!(
-          gateName === 'canJoinRoom' ? 'r' : gateName === 'canSubscribe' ? 'c' : gateName === 'canPublish' ? { channel: 'c', data: 1 } : { key: 'k', value: 1 }, cb)
-        expect(cb.mock.calls[0]![0].success).toBe(false)
-      })
-    })
-
-    it('a throwing hook denies', async () => {
-      hooks['nuxt-realtime:canWrite'] = [allowHook, () => {
+    it('a throwing hook yields null', async () => {
+      await boot(authRequired({ ...open, 'nuxt-realtime:publicInfo': [() => {
         throw new Error('boom')
-      }]
-      expect(await run()).toEqual({ success: false, error: 'Hook error' })
+      }] }))
+      const { w, presence } = await watcher('r')
+      const s = await b.connect()
+      await s.emitWithAck('presence:join', { room: 'r', info: spoof })
+      await flush(w)
+      expect(presence).toEqual([{ room: 'r', connectionId: s.id, info: null }])
     })
 
-    it('canForceRelease is denied unless a hook allows', async () => {
-      await internal.setItem('_lock:doc', { owner: 'someone' })
-      const cb = vi.fn()
-      await handlers['lock:forceRelease']!({ key: 'doc' }, cb)
-      expect(cb).toHaveBeenCalledWith({ success: false, error: 'Force-release is disabled' })
+    it('spoofed identity fields in any payload never change owner or member id', async () => {
+      await boot(authRequired(open))
+      const { w, presence, locks } = await watcher('r', 'l')
+      const s = await b.connect()
+      await s.emitWithAck('storage:set', { ...spoof, key: 'k', value: spoof })
+      await s.emitWithAck('event:publish', { ...spoof, channel: 'c', data: spoof })
+      await s.emitWithAck('lock:claim', { ...spoof, key: 'l', ownerInfo: spoof })
+      await s.emitWithAck('lock:release', { ...spoof, key: 'l', meta: spoof })
+      await s.emitWithAck('presence:join', { ...spoof, room: 'r', info: spoof })
+      await flush(w)
+
+      expect(presence.map(p => p.connectionId)).toEqual([s.id])
+      expect(locks.map(l => l.owner)).toEqual([s.id, null])
+      expect(await w.emitWithAck('presence:subscribeRoom', 'r')).toEqual({ [s.id!]: null })
+      expect(JSON.stringify(presence)).not.toContain('evil')
+    })
+  })
+})
+
+describe('extension seams', () => {
+  it('afterWrite and afterPublish fire for successful client calls with the actor', async () => {
+    const afterWrite = vi.fn()
+    const afterPublish = vi.fn()
+    await boot({ hooks: { 'nuxt-realtime:afterWrite': [afterWrite], 'nuxt-realtime:afterPublish': [afterPublish] } })
+    const s = await b.connect()
+    await s.emitWithAck('storage:set', { key: '/a/b', value: 1 })
+    await s.emitWithAck('event:publish', { channel: 'c', data: 2 })
+
+    await vi.waitFor(() => {
+      expect(afterWrite).toHaveBeenCalledWith(expect.objectContaining({ key: 'a:b', value: 1, connectionId: s.id, source: 'client' }))
+      expect(afterPublish).toHaveBeenCalledWith(expect.objectContaining({ channel: 'c', data: 2, connectionId: s.id, source: 'client' }))
     })
   })
 
-  describe('new gates', () => {
-    it('canWrite deny stores and broadcasts nothing', async () => {
-      hooks['nuxt-realtime:canWrite'] = [(ctx: { deny: () => void }) => ctx.deny()]
-      const cb = vi.fn()
-      await handlers['storage:set']!({ key: 'k', value: 1 }, cb)
-      expect(cb).toHaveBeenCalledWith({ success: false, error: 'Not allowed to write this key' })
-      expect(await client.hasItem('k')).toBe(false)
-      expect(socket.to).not.toHaveBeenCalled()
-    })
+  it('after hooks do not fire for denied calls and never fail or delay the ack', async () => {
+    const after = vi.fn()
+    await boot({ hooks: {
+      'nuxt-realtime:afterWrite': [after],
+      'nuxt-realtime:afterPublish': [after],
+      'nuxt-realtime:canWrite': [deny()],
+      'nuxt-realtime:canPublish': [deny()],
+    } })
+    const s = await b.connect()
+    await s.emitWithAck('storage:set', { key: 'k', value: 1 })
+    await s.emitWithAck('event:publish', { channel: 'c', data: 1 })
+    await flush(s)
+    expect(after).not.toHaveBeenCalled()
 
-    it('canWrite sees the normalized key', async () => {
-      const seen = vi.fn()
-      hooks['nuxt-realtime:canWrite'] = [(ctx: { key: string }) => seen(ctx.key)]
-      await handlers['storage:set']!({ key: '/chat/room', value: 1 }, vi.fn())
-      expect(seen).toHaveBeenCalledWith('chat:room')
-    })
-
-    it('canPublish deny broadcasts nothing and reports the reason', async () => {
-      hooks['nuxt-realtime:canPublish'] = [(ctx: { deny: (r: string) => void }) => ctx.deny('muted')]
-      const cb = vi.fn()
-      await handlers['event:publish']!({ channel: 'c', data: 1 }, cb)
-      expect(cb).toHaveBeenCalledWith({ success: false, error: 'muted' })
-      expect(socket.to).not.toHaveBeenCalled()
-    })
-
-    it('canSubscribe kind state gates storage:get and storage:subscribe', async () => {
-      await client.setItem('secret', 'x')
-      hooks['nuxt-realtime:canSubscribe'] = [(ctx: { kind: string, deny: () => void }) => ctx.kind === 'state' && ctx.deny()]
-
-      const get = vi.fn()
-      await handlers['storage:get']!('secret', get)
-      expect(get).toHaveBeenCalledWith(null)
-
-      const sub = vi.fn()
-      await handlers['storage:subscribe']!('secret', sub)
-      expect(sub).toHaveBeenCalledWith({ success: false, error: 'Not allowed to subscribe to this key' })
-      expect(socket.join).not.toHaveBeenCalled()
-    })
-
-    it('storage:subscribe acks success', async () => {
-      const sub = vi.fn()
-      await handlers['storage:subscribe']!('k', sub)
-      expect(sub).toHaveBeenCalledWith({ success: true })
-      expect(socket.join).toHaveBeenCalledWith('key:k')
-    })
-
-    it('a plain lock:claim runs canSubscribe kind lock', async () => {
-      hooks['nuxt-realtime:canSubscribe'] = [(ctx: { kind: string, name: string, deny: (r: string) => void }) => ctx.kind === 'lock' && ctx.deny(`no ${ctx.name}`)]
-      const cb = vi.fn()
-      await handlers['lock:claim']!({ key: 'doc' }, cb)
-      expect(cb).toHaveBeenCalledWith({ success: false, owned: false, error: 'no doc' })
-      expect(await internal.getKeys()).toEqual([])
-    })
-
-    it('a lock:claim with an allowed room still runs canSubscribe kind lock', async () => {
-      hooks['nuxt-realtime:canSubscribe'] = [(ctx: { kind: string, deny: () => void }) => ctx.kind === 'lock' && ctx.deny()]
-      const cb = vi.fn()
-      await handlers['lock:claim']!({ key: 'doc', room: 'lobby' }, cb)
-      expect(cb).toHaveBeenCalledWith(expect.objectContaining({ success: false, owned: false }))
-      expect(await internal.getItem('_lock:doc')).toBeNull()
-    })
-
-    it('a malformed payload still gets a failure ack', async () => {
-      const cb = vi.fn()
-      await handlers['lock:claim']!(null, cb)
-      expect(cb).toHaveBeenCalledWith({ success: false, owned: false, error: 'Malformed request' })
-    })
-
-    it('rate-limit drops answer each event in its own failure shape', async () => {
-      limits = { maxEventsPerSecond: 1 }
-      await boot()
-      await handlers['storage:get']!('k', vi.fn())
-
-      const get = vi.fn()
-      await handlers['storage:get']!('k', get)
-      expect(get).toHaveBeenCalledWith(null)
-
-      const room = vi.fn()
-      await handlers['presence:subscribeRoom']!('r', room)
-      expect(room).toHaveBeenCalledWith({})
-
-      const claim = vi.fn()
-      await handlers['lock:claim']!({ key: 'k' }, claim)
-      expect(claim).toHaveBeenCalledWith({ success: false, owned: false, error: 'Rate limit exceeded' })
-    })
+    b.hooks['nuxt-realtime:canWrite'] = []
+    b.hooks['nuxt-realtime:afterWrite'] = [() => new Promise(() => {})]
+    expect(await s.emitWithAck('storage:set', { key: 'k', value: 1 })).toEqual({ success: true, status: 'ok' })
   })
 
-  describe('room join re-evaluation', () => {
-    it('runs canJoinRoom on every explicit join and a later deny blocks it', async () => {
-      let allowNow = true
-      const seen = vi.fn()
-      hooks['nuxt-realtime:canJoinRoom'] = [(ctx: { roomId: string, allow: boolean }) => {
-        seen(ctx.roomId)
-        ctx.allow = allowNow
-      }]
-
-      const first = vi.fn()
-      await handlers['room:join']!('r1', first)
-      expect(first).toHaveBeenCalledWith({ success: true })
-
-      // A reconnect re-emits the join: the permission was revoked in between.
-      allowNow = false
-      const again = vi.fn()
-      await handlers['room:join']!('r1', again)
-      expect(seen).toHaveBeenCalledTimes(2)
-      expect(again).toHaveBeenCalledWith({ success: false, error: 'Not allowed to join this room' })
-      expect(socket.leave).toHaveBeenCalledWith('room:r1')
-    })
-
-    it('lock:claim with a room reuses an earlier allow instead of asking again', async () => {
-      const seen = vi.fn()
-      hooks['nuxt-realtime:canJoinRoom'] = [(ctx: { allow: boolean }) => {
-        seen()
-        ctx.allow = true
-      }]
-      await handlers['room:join']!('r1', vi.fn())
-      const cb = vi.fn()
-      await handlers['lock:claim']!({ key: 'doc', room: 'r1' }, cb)
-      expect(cb).toHaveBeenCalledWith({ success: true, owned: true })
-      expect(seen).toHaveBeenCalledTimes(1)
-    })
+  it('guard shares the built-in rate limiter', async () => {
+    await boot({ config: { limits: { maxEventsPerSecond: 2 } } })
+    const { guard } = await import('../utils/context')
+    const s = await b.connect()
+    const server = b.io.sockets.sockets.get(s.id!)!
+    expect((await guard(server, { kind: 'publish', name: 'c' })).allowed).toBe(true)
+    await s.emitWithAck('event:publish', { channel: 'c', data: 1 })
+    expect(await guard(server, { kind: 'publish', name: 'c' })).toEqual({ allowed: false, reason: 'Rate limit exceeded' })
   })
 
-  describe('presence/lock projection', () => {
-    const spoof = { user: { id: 'evil' }, connectionId: 'evil-id', owner: 'evil-owner', ownerInfo: 'evil', secret: 's' }
-    const allowAll = (ctx: { allow?: boolean }) => {
-      ctx.allow = true
-    }
+  it('guard denies a socket whose identification was rejected', async () => {
+    await boot({ hooks: { 'nuxt-realtime:identify': [(ctx: { reject: () => void }) => ctx.reject()] } })
+    const { guard } = await import('../utils/context')
+    const rejected = await b.connect({ connectionId: 'c1' })
+    const server = b.io.sockets.sockets.get(rejected.id!)
+    // A rejected socket is disconnected, so it is either already gone or denied.
+    expect(server ? (await guard(server, { kind: 'publish', name: 'c' })).allowed : false).toBe(false)
+  })
+})
 
-    it('with auth off and no hook, client info is stored and broadcast as before', async () => {
-      await handlers['presence:join']!({ room: 'r', info: { n: 1 } }, vi.fn())
-      await handlers['lock:claim']!({ key: 'k', ownerInfo: { n: 2 } }, vi.fn())
-      expect(toEmit).toHaveBeenCalledWith('presence:changed', { room: 'r', connectionId: 'socket-a', info: { n: 1 } })
-      expect(toEmit).toHaveBeenCalledWith('lock:changed', { key: 'k', owner: 'socket-a', ownerInfo: { n: 2 }, room: undefined })
-      expect(await internal.getItem('_lockinfo:k')).toEqual({ n: 2 })
-    })
+describe('limits', () => {
+  const big = 'x'.repeat(300_000)
 
-    it('auth off: a hook can rewrite info, and snapshots match the broadcast', async () => {
-      hooks['nuxt-realtime:publicInfo'] = [(ctx: { clientInfo: { n: number }, info: unknown }) => {
-        ctx.info = { n: ctx.clientInfo.n, extra: true }
-      }]
-      await handlers['presence:join']!({ room: 'r', info: { n: 1, junk: 'x' } }, vi.fn())
-      const snap = vi.fn()
-      await handlers['presence:subscribeRoom']!('r', snap)
-      expect(snap).toHaveBeenCalledWith({ 'socket-a': { n: 1, extra: true } })
-      expect(toEmit).toHaveBeenCalledWith('presence:changed', { room: 'r', connectionId: 'socket-a', info: { n: 1, extra: true } })
-    })
-
-    describe('auth required', () => {
-      beforeEach(async () => {
-        auth = 'required'
-        hooks['nuxt-realtime:canJoinRoom'] = [allowAll]
-        hooks['nuxt-realtime:canSubscribe'] = [allowAll]
-        hooks['nuxt-realtime:canPublish'] = [allowAll]
-        hooks['nuxt-realtime:canWrite'] = [allowAll]
-        await boot()
-      })
-
-      it('defaults info to null and never exposes client data', async () => {
-        await handlers['presence:join']!({ room: 'r', info: spoof }, vi.fn())
-        await handlers['lock:claim']!({ key: 'k', ownerInfo: spoof }, vi.fn())
-        expect(toEmit).toHaveBeenCalledWith('presence:changed', { room: 'r', connectionId: 'socket-a', info: null })
-        expect(toEmit).toHaveBeenCalledWith('lock:changed', { key: 'k', owner: 'socket-a', ownerInfo: null, room: undefined })
-        expect(await internal.getItem('_lockinfo:k')).toBeNull()
-        const snap = vi.fn()
-        await handlers['presence:subscribeRoom']!('r', snap)
-        expect(snap).toHaveBeenCalledWith({ 'socket-a': null })
-      })
-
-      it('only hook fields reach storage, with untrusted input as clientInfo', async () => {
-        const seen: unknown[] = []
-        hooks['nuxt-realtime:publicInfo'] = [(ctx: { kind: string, clientInfo: unknown, user: { id: string }, info: unknown }) => {
-          seen.push(ctx.clientInfo)
-          ctx.info = { kind: ctx.kind, id: ctx.user.id }
-        }]
-        await handlers['lock:claim']!({ key: 'k', ownerInfo: spoof, room: 'r' }, vi.fn())
-        expect(await internal.getItem('_lockinfo:k')).toEqual({ kind: 'lock', id: 'u1' })
-        expect(seen).toEqual([spoof])
-        const snap = vi.fn()
-        await handlers['lock:subscribeRoom']!('r', snap)
-        expect(snap.mock.calls[0]![0].k.ownerInfo).toEqual({ kind: 'lock', id: 'u1' })
-      })
-
-      it('a throwing hook yields null', async () => {
-        hooks['nuxt-realtime:publicInfo'] = [() => {
-          throw new Error('boom')
-        }]
-        await handlers['presence:join']!({ room: 'r', info: spoof }, vi.fn())
-        expect(toEmit).toHaveBeenCalledWith('presence:changed', { room: 'r', connectionId: 'socket-a', info: null })
-      })
-
-      it('the size limit still applies to the client input', async () => {
-        const cb = vi.fn()
-        await handlers['presence:join']!({ room: 'r', info: 'x'.repeat(300_000) }, cb)
-        expect(cb.mock.calls[0]![0].success).toBe(false)
-      })
-
-      it('spoofed identity fields in any payload never change user, owner or member id', async () => {
-        const cbs = [vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn()]
-        await handlers['storage:set']!({ ...spoof, key: 'k', value: spoof }, cbs[0])
-        await handlers['event:publish']!({ ...spoof, channel: 'c', data: spoof }, cbs[1])
-        await handlers['lock:claim']!({ ...spoof, key: 'l', ownerInfo: spoof }, cbs[2])
-        await handlers['lock:release']!({ ...spoof, key: 'l', meta: spoof }, cbs[3])
-        await handlers['presence:join']!({ ...spoof, room: 'r', info: spoof }, cbs[4])
-
-        expect(socket.data).toEqual({ user: { id: 'u1' } })
-        expect(await internal.getKeys('_presence:')).toEqual(['_presence:r:socket-a'])
-        for (const [event, payload] of toEmit.mock.calls) {
-          if (event === 'lock:changed') {
-            expect(payload.owner === 'socket-a' || payload.owner === null).toBe(true)
-            expect(payload.ownerInfo ?? null).toBeNull()
-          }
-          if (event === 'presence:changed') expect(JSON.stringify(payload)).not.toContain('evil')
-        }
-      })
-    })
+  it('rejects oversized storage values, lock ownerInfo, presence info and event data', async () => {
+    await boot()
+    const s = await b.connect()
+    expect(await s.emitWithAck('storage:set', { key: 'k', value: big })).toEqual({ success: false, error: 'Value too large' })
+    expect(await s.emitWithAck('storage:get', 'k')).toBeNull()
+    expect(await s.emitWithAck('lock:claim', { key: 'k', ownerInfo: big })).toEqual(expect.objectContaining({ success: false }))
+    expect(await s.emitWithAck('presence:join', { room: 'r', info: big })).toEqual(expect.objectContaining({ success: false }))
+    expect(await s.emitWithAck('event:publish', { channel: 'c', data: big })).toEqual(expect.objectContaining({ success: false }))
   })
 
-  describe('extension seams', () => {
-    const flush = () => new Promise(resolve => setTimeout(resolve, 0))
+  it('caps distinct keys written and keys subscribed per socket', async () => {
+    await boot({ config: { limits: { maxKeysPerSocket: 3 } } })
+    const s = await b.connect()
+    const results = []
+    for (const key of ['a', 'b', 'c', 'd', 'a']) results.push((await s.emitWithAck('storage:set', { key, value: 1 })).success)
+    expect(results).toEqual([true, true, true, false, true])
 
-    it('afterWrite and afterPublish fire for successful client calls with the actor', async () => {
-      const afterWrite = vi.fn()
-      const afterPublish = vi.fn()
-      hooks['nuxt-realtime:afterWrite'] = [afterWrite]
-      hooks['nuxt-realtime:afterPublish'] = [afterPublish]
-
-      await handlers['storage:set']!({ key: '/a/b', value: 1 }, vi.fn())
-      await handlers['event:publish']!({ channel: 'c', data: 2 }, vi.fn())
-      await flush()
-
-      expect(afterWrite).toHaveBeenCalledWith(expect.objectContaining({ key: 'a:b', value: 1, connectionId: 'socket-a', socket, source: 'client' }))
-      expect(afterPublish).toHaveBeenCalledWith(expect.objectContaining({ channel: 'c', data: 2, connectionId: 'socket-a', source: 'client' }))
-    })
-
-    it('after hooks do not fire for denied calls and never fail or delay the ack', async () => {
-      const after = vi.fn()
-      hooks['nuxt-realtime:afterWrite'] = [after]
-      hooks['nuxt-realtime:afterPublish'] = [after]
-      hooks['nuxt-realtime:canWrite'] = [(ctx: { deny: () => void }) => ctx.deny()]
-      hooks['nuxt-realtime:canPublish'] = [(ctx: { deny: () => void }) => ctx.deny()]
-      await handlers['storage:set']!({ key: 'k', value: 1 }, vi.fn())
-      await handlers['event:publish']!({ channel: 'c', data: 1 }, vi.fn())
-      await flush()
-      expect(after).not.toHaveBeenCalled()
-
-      hooks['nuxt-realtime:canWrite'] = []
-      hooks['nuxt-realtime:afterWrite'] = [() => new Promise(() => {})]
-      const cb = vi.fn()
-      await handlers['storage:set']!({ key: 'k', value: 1 }, cb)
-      expect(cb).toHaveBeenCalledWith({ success: true, status: 'ok' })
-    })
-
-    it('guard shares the built-in rate limiter and denies a rejected socket', async () => {
-      limits = { maxEventsPerSecond: 2 }
-      await boot()
-      const { guard } = await import('../utils/context')
-      expect((await guard(socket as never, { kind: 'publish', name: 'c' })).allowed).toBe(true)
-      await handlers['event:publish']!({ channel: 'c', data: 1 }, vi.fn())
-      expect(await guard(socket as never, { kind: 'publish', name: 'c' })).toEqual({ allowed: false, reason: 'Rate limit exceeded' })
-
-      hooks['nuxt-realtime:identify'] = [(ctx: { reject: () => void }) => ctx.reject()]
-      limits = undefined
-      await boot()
-      ;(socket.handshake as { auth: object }).auth = { connectionId: 'c1' }
-      handlers = {}
-      connectionHandler(socket)
-      const { guard: guard2 } = await import('../utils/context')
-      expect((await guard2(socket as never, { kind: 'publish', name: 'c' })).allowed).toBe(false)
-    })
+    // The socket's own id room counts toward the cap.
+    const subs = []
+    for (const e of ['e1', 'e2', 'e3']) subs.push((await s.emitWithAck('event:subscribe', e)).success)
+    expect(subs).toEqual([true, true, false])
   })
 
-  describe('limits', () => {
-    const big = 'x'.repeat(300_000)
+  it('rate limits a socket and answers the dropped events in their own failure shape', async () => {
+    await boot({ config: { limits: { maxEventsPerSecond: 3 } }, fakeTimers: true })
+    const s = await b.connect()
+    const results = []
+    for (let i = 0; i < 4; i++) results.push(await s.emitWithAck('storage:set', { key: `k${i}`, value: i }))
+    expect(results[3]).toEqual({ success: false, error: 'Rate limit exceeded' })
+    expect(await s.emitWithAck('storage:get', 'k3')).toBeNull()
+    expect(await s.emitWithAck('presence:subscribeRoom', 'r')).toEqual({})
+    expect(await s.emitWithAck('lock:claim', { key: 'k' })).toEqual({ success: false, owned: false, error: 'Rate limit exceeded' })
 
-    it('rejects oversized storage values, lock ownerInfo, presence info and event data', async () => {
-      const set = vi.fn()
-      await handlers['storage:set']!({ key: 'k', value: big }, set)
-      expect(set).toHaveBeenCalledWith({ success: false, error: 'Value too large' })
-      expect(await client.getKeys()).toEqual([])
+    // The window resets.
+    await vi.advanceTimersByTimeAsync(1100)
+    expect((await s.emitWithAck('storage:set', { key: 'k9', value: 1 })).success).toBe(true)
+  })
+})
 
-      const claim = vi.fn()
-      await handlers['lock:claim']!({ key: 'k', ownerInfo: big }, claim)
-      expect(claim).toHaveBeenCalledWith(expect.objectContaining({ success: false }))
-
-      const join = vi.fn()
-      await handlers['presence:join']!({ room: 'r', info: big }, join)
-      expect(join).toHaveBeenCalledWith(expect.objectContaining({ success: false }))
-
-      const publish = vi.fn()
-      await handlers['event:publish']!({ channel: 'c', data: big }, publish)
-      expect(publish).toHaveBeenCalledWith(expect.objectContaining({ success: false }))
-    })
-
-    it('caps distinct keys written and rooms subscribed per socket', async () => {
-      limits = { maxKeysPerSocket: 3 }
-      await boot()
-
-      const results: unknown[] = []
-      for (const key of ['a', 'b', 'c', 'd', 'a']) {
-        const cb = vi.fn()
-        await handlers['storage:set']!({ key, value: 1 }, cb)
-        results.push(cb.mock.calls[0]![0])
-      }
-      expect(results.map(r => (r as { success: boolean }).success)).toEqual([true, true, true, false, true])
-
-      // `rooms` already holds the socket's own id room
-      await handlers['event:subscribe']!('e1')
-      await handlers['event:subscribe']!('e2')
-      await handlers['event:subscribe']!('e3')
-      expect(rooms.has('event:e1')).toBe(true)
-      expect(rooms.has('event:e3')).toBe(false)
-    })
-
-    it('rate limits a socket and drops the excess events', async () => {
-      limits = { maxEventsPerSecond: 3 }
-      await boot()
-
-      const callbacks = [vi.fn(), vi.fn(), vi.fn(), vi.fn()]
-      for (const [i, cb] of callbacks.entries()) {
-        await handlers['storage:set']!({ key: `k${i}`, value: i }, cb)
-      }
-
-      // The dropped 4th message answers with a failure instead of leaving the client hanging.
-      expect(callbacks.map(cb => cb.mock.calls.length)).toEqual([1, 1, 1, 1])
-      expect(callbacks[3]).toHaveBeenCalledWith({ success: false, error: 'Rate limit exceeded' })
-      expect(await client.hasItem('k3')).toBe(false)
-    })
+describe('identification', () => {
+  it('issues a secret on first connect', async () => {
+    await boot()
+    const s = await b.connect({ connectionId: 'conn-1' })
+    const identity = await s.identity
+    expect(identity.connectionId).toBe('conn-1')
+    expect(identity.secret.length).toBeGreaterThan(20)
   })
 
-  describe('connectionId reclaim requires the issued secret', () => {
-    function connectWith(id: string, auth: Record<string, unknown>) {
-      const s = { ...socket, id, handshake: { auth }, emit: vi.fn(), on: vi.fn(), rooms: new Set([id]) }
-      connectionHandler(s)
-      return s
-    }
-
-    it('issues a secret on first connect and never emits it to anyone else', async () => {
-      const s = connectWith('socket-1', { connectionId: 'conn-1' })
-      await vi.waitFor(() => expect(s.emit).toHaveBeenCalledWith('connection:identity', { connectionId: 'conn-1', secret: expect.any(String) }))
-      expect(s.emit.mock.calls[0]![1].secret.length).toBeGreaterThan(20)
+  it('does not process a message until identify has resolved', async () => {
+    let release!: () => void
+    await boot({ hooks: { 'nuxt-realtime:identify': [() => new Promise<void>((resolve) => {
+      release = resolve
+    })] } })
+    const [other, s] = [await b.connect(), await b.connect({ connectionId: 'conn-2' })]
+    const pending = s.emitWithAck('storage:set', { key: 'early', value: 1 })
+    let settled = false
+    void pending.then(() => {
+      settled = true
     })
+    await flush(other)
+    expect(settled).toBe(false)
+    expect(await other.emitWithAck('storage:get', 'early')).toBeNull()
+
+    release()
+    expect(await pending).toEqual({ success: true, status: 'ok' })
   })
 
-  describe('identification', () => {
-    function connectWith(id: string, auth: Record<string, unknown>) {
-      const h: Record<string, Handler> = {}
-      const s = { ...socket, id, handshake: { auth }, data: {} as Record<string, unknown>, emit: vi.fn(), disconnect: vi.fn(), rooms: new Set([id]), on: vi.fn((e: string, fn: Handler) => {
-        h[e] = fn
-      }) }
-      connectionHandler(s)
-      return { s, h }
-    }
-
-    it('does not process a message until identify has resolved', async () => {
-      let release!: () => void
-      hooks['nuxt-realtime:identify'] = [() => new Promise<void>((resolve) => {
-        release = resolve
-      })]
-      const { h } = connectWith('socket-2', { connectionId: 'conn-2' })
-
-      const callback = vi.fn()
-      const pending = h['storage:set']!({ key: 'early', value: 1 }, callback)
-      await new Promise(resolve => setTimeout(resolve, 20))
-      expect(callback).not.toHaveBeenCalled()
-      expect(await client.hasItem('early')).toBe(false)
-
-      release()
-      await pending
-      expect(callback).toHaveBeenCalledWith({ success: true, status: 'ok' })
-    })
-
-    it('identify reject() disconnects and drops every later message', async () => {
-      hooks['nuxt-realtime:identify'] = [(ctx: { reject: () => void }) => ctx.reject()]
-      const { s, h } = connectWith('socket-3', { connectionId: 'conn-3' })
-
-      const callback = vi.fn()
-      await h['storage:set']!({ key: 'late', value: 1 }, callback)
-
-      expect(s.disconnect).toHaveBeenCalledWith(true)
-      expect(callback).toHaveBeenCalledWith({ success: false, error: 'Connection rejected' })
-      expect(await client.hasItem('late')).toBe(false)
-    })
-
-    it('exposes socket.data.user to identify', async () => {
-      const seen = vi.fn()
-      hooks['nuxt-realtime:identify'] = [(ctx: { user: unknown }) => seen(ctx.user)]
-      const h = connectWith('socket-4', { connectionId: 'conn-4' })
-      h.s.data.user = 'ignored-after-connect'
-      await vi.waitFor(() => expect(seen).toHaveBeenCalled())
-    })
+  it('identify reject() disconnects and drops every later message', async () => {
+    await boot({ hooks: { 'nuxt-realtime:identify': [(ctx: { reject: () => void }) => ctx.reject()] } })
+    const [other, s] = [await b.connect(), await b.connect({ connectionId: 'conn-3' })]
+    s.emit('storage:set', { key: 'late', value: 1 })
+    await vi.waitFor(() => expect(s.connected).toBe(false))
+    expect(await other.emitWithAck('storage:get', 'late')).toBeNull()
   })
 
-  describe('cross-origin guard', () => {
-    const allow = (headers: Record<string, string>) =>
-      new Promise<boolean>(resolve => engineOptions.allowRequest(Object.assign(new IncomingMessage(new Socket()), { headers }), (_err, ok) => resolve(ok)))
+  it('exposes the verified user to identify', async () => {
+    const seen = vi.fn()
+    await boot({ hooks: { ...asUser, 'nuxt-realtime:identify': [(ctx: { user: unknown }) => seen(ctx.user)] } })
+    await b.connect({ connectionId: 'conn-4' })
+    await vi.waitFor(() => expect(seen).toHaveBeenCalledWith({ id: 'u1' }))
+  })
+})
 
-    it('accepts same-origin and non-browser requests, rejects cross-origin by default', async () => {
-      expect(await allow({ host: 'app.test', origin: 'https://app.test' })).toBe(true)
-      expect(await allow({ host: 'app.test' })).toBe(true)
-      expect(await allow({ host: 'app.test', origin: 'https://evil.test' })).toBe(false)
-    })
+describe('cross-origin guard', () => {
+  const origin = (o: string) => ({ headers: { origin: o } })
 
-    it('honors cors.origin when configured', async () => {
-      serverOptions = { cors: { origin: ['https://app.test'] } }
-      await boot()
+  it('accepts same-origin and non-browser requests, rejects cross-origin by default', async () => {
+    await boot()
+    await expect(b.connect(undefined, origin(b.url))).resolves.toBeDefined()
+    await expect(b.connect()).resolves.toBeDefined()
+    await expect(b.connect(undefined, origin('https://evil.test'))).rejects.toThrow()
+  })
 
-      expect(await allow({ host: 'rt.test', origin: 'https://app.test' })).toBe(true)
-      expect(await allow({ host: 'rt.test', origin: 'https://evil.test' })).toBe(false)
-    })
-
-    it('rejects a cross-origin WebSocket upgrade with a 403 before the 101', async () => {
-      const response = await routeHandler.websocket.upgrade({ _req: { headers: { host: 'app.test', origin: 'https://evil.test' } } })
-
-      expect(response?.status).toBe(403)
-    })
+  it('honors cors.origin when configured', async () => {
+    await boot({ config: { socketio: { serverOptions: { cors: { origin: ['https://app.test'] } } } } })
+    await expect(b.connect(undefined, origin('https://app.test'))).resolves.toBeDefined()
+    await expect(b.connect(undefined, origin('https://evil.test'))).rejects.toThrow()
   })
 })

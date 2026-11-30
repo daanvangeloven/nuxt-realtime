@@ -1,4 +1,4 @@
-import { ref, onUnmounted, readonly, type Ref } from 'vue'
+import { ref, onScopeDispose, readonly, type Ref } from 'vue'
 import { useNuxtApp } from '#app'
 import type { LockChangedPayload, LockRoomSnapshot } from '../types'
 
@@ -43,7 +43,7 @@ export function useRealtimeLockRoom(room: string): UseRealtimeLockRoomReturn {
     socket.on('connect', subscribe)
   }
 
-  onUnmounted(() => {
+  onScopeDispose(() => {
     if (!socket) return
     socket.off('lock:changed', handleLockChanged)
     socket.off('connect', subscribe)
