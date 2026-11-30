@@ -21,7 +21,13 @@ Drop-in realtime state sync for Nuxt. Implement `useRealtimeState()` and it work
 
 ## Set up with AI
 
-Paste the setup prompt from the [installation docs](https://nuxtrealtime.com/getting-started/installation#install-with-an-ai-agent) into Claude Code, Codex or Cursor, or give your agent the skill:
+Paste this into Claude Code, Codex or Cursor:
+
+```md
+Read and follow the instructions in https://raw.githubusercontent.com/daanvangeloven/nuxt-realtime/master/prompts/setup.md
+```
+
+Or give your agent the skill:
 
 ```bash
 npx skills add daanvangeloven/nuxt-realtime
