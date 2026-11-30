@@ -1,5 +1,47 @@
 # Changelog
 
+## v0.3.0
+
+[compare changes](https://github.com/daanvangeloven/nuxt-realtime/compare/v0.2.1...v0.3.0)
+
+Read more about this release: [nuxtrealtime.com/blog/version-3](https://nuxtrealtime.com/blog/version-3)
+
+### 🚀 Enhancements
+
+- **Required authentication:** new `auth: 'required'` option and `nuxt-realtime:authenticate` hook. Connections are authenticated before the transport opens (polling handshake and WebSocket upgrade); a refused client gets a `401`/`403` and never an open socket ([fc785bb](https://github.com/daanvangeloven/nuxt-realtime/commit/fc785bb))
+- **Gate hooks:** new `canWrite` and `canForceRelease` hooks, `canSubscribe` now also gates state reads, every gate gets `user`, `socket` and `deny(reason)`, and denied calls return the reason in the acknowledgement. With `auth: 'required'` all gates deny by default ([82d0e8b](https://github.com/daanvangeloven/nuxt-realtime/commit/82d0e8b))
+- **Server-owned presence and lock info:** new `nuxt-realtime:publicInfo` hook decides what other clients see; client values arrive only as `ctx.clientInfo` ([38cebb9](https://github.com/daanvangeloven/nuxt-realtime/commit/38cebb9))
+- **Extension seams:** `guard()` and `useRealtimeServer()` server auto-imports, plus `nuxt-realtime:afterWrite` and `nuxt-realtime:afterPublish` hooks ([73b7763](https://github.com/daanvangeloven/nuxt-realtime/commit/73b7763))
+- **Multi-instance:** presence and lock changes are relayed across instances over Redis, and connections of an instance silent for longer than the new `instanceTimeoutMs` are released ([30d8f25](https://github.com/daanvangeloven/nuxt-realtime/commit/30d8f25))
+
+### 🩹 Fixes
+
+- Run the client auth hook before every connection attempt opens the transport ([655ed47](https://github.com/daanvangeloven/nuxt-realtime/commit/655ed47))
+- Gate room lock claims, harden sweep liveness and identity errors ([d2e9d0c](https://github.com/daanvangeloven/nuxt-realtime/commit/d2e9d0c))
+- Close sweep races, an identify bypass, presence null joins and auth timing issues ([fb10d4b](https://github.com/daanvangeloven/nuxt-realtime/commit/fb10d4b))
+- Serialize revive with expire, reserve key slots before await, null presence info ([57ce107](https://github.com/daanvangeloven/nuxt-realtime/commit/57ce107))
+
+### ⚠️ Breaking Changes
+
+These apply even with `auth` unset:
+
+- A cross-origin WebSocket gets a `403` before the upgrade, instead of `101` followed by close code 1008.
+- Gate hooks vote: any deny wins, `ctx.allow = true` can no longer undo another hook's deny, and `ctx.allow` starts as `undefined`.
+- `canJoinRoom` runs on every explicit join, not only the first one per connection.
+- `useRealtimePresence().join()` resolves to a `boolean`, and `members` values can be `null`.
+- A registered `authenticate` hook that rejects refuses the connection.
+- No socket handler runs before `identify` has finished. Calls dropped by the rate limit or from a rejected socket get a failed acknowledgement instead of hanging.
+
+### 📖 Documentation
+
+- New [Securing your app](https://nuxtrealtime.com/getting-started/securing-your-app) guide, and an options table on the configuration page ([eecdd39](https://github.com/daanvangeloven/nuxt-realtime/commit/eecdd39), [983002d](https://github.com/daanvangeloven/nuxt-realtime/commit/983002d))
+- Highlighted post and timeline on the blog page ([e92aedf](https://github.com/daanvangeloven/nuxt-realtime/commit/e92aedf))
+- `llms.txt`, sitemap, robots and an AI setup prompt ([b499cf8](https://github.com/daanvangeloven/nuxt-realtime/commit/b499cf8), [8efa0e5](https://github.com/daanvangeloven/nuxt-realtime/commit/8efa0e5))
+
+### ❤️ Contributors
+
+- Daanvangeloven <daanvangeloven@gmail.com>
+
 ## v0.2.1
 
 [compare changes](https://github.com/daanvangeloven/nuxt-realtime/compare/v0.2.0...v0.2.1)
