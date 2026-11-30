@@ -18,6 +18,7 @@ export default defineConfig({
     },
   },
   test: {
+    fsModuleCache: false,
     exclude: ['**/node_modules/**', '**/.git/**', '**/dist/**'],
   },
 })
