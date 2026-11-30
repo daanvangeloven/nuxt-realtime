@@ -521,11 +521,11 @@ describe('socketio plugin hardening', () => {
 
       it('spoofed identity fields in any payload never change user, owner or member id', async () => {
         const cbs = [vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn()]
-        await handlers['storage:set']!({ key: 'k', value: spoof, ...spoof }, cbs[0])
-        await handlers['event:publish']!({ channel: 'c', data: spoof, ...spoof }, cbs[1])
-        await handlers['lock:claim']!({ key: 'l', ownerInfo: spoof, ...spoof }, cbs[2])
-        await handlers['lock:release']!({ key: 'l', meta: spoof, ...spoof }, cbs[3])
-        await handlers['presence:join']!({ room: 'r', info: spoof, ...spoof }, cbs[4])
+        await handlers['storage:set']!({ ...spoof, key: 'k', value: spoof }, cbs[0])
+        await handlers['event:publish']!({ ...spoof, channel: 'c', data: spoof }, cbs[1])
+        await handlers['lock:claim']!({ ...spoof, key: 'l', ownerInfo: spoof }, cbs[2])
+        await handlers['lock:release']!({ ...spoof, key: 'l', meta: spoof }, cbs[3])
+        await handlers['presence:join']!({ ...spoof, room: 'r', info: spoof }, cbs[4])
 
         expect(socket.data).toEqual({ user: { id: 'u1' } })
         expect(await internal.getKeys('_presence:')).toEqual(['_presence:r:socket-a'])
@@ -537,6 +537,60 @@ describe('socketio plugin hardening', () => {
           if (event === 'presence:changed') expect(JSON.stringify(payload)).not.toContain('evil')
         }
       })
+    })
+  })
+
+  describe('extension seams', () => {
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0))
+
+    it('afterWrite and afterPublish fire for successful client calls with the actor', async () => {
+      const afterWrite = vi.fn()
+      const afterPublish = vi.fn()
+      hooks['nuxt-realtime:afterWrite'] = [afterWrite]
+      hooks['nuxt-realtime:afterPublish'] = [afterPublish]
+
+      await handlers['storage:set']!({ key: '/a/b', value: 1 }, vi.fn())
+      await handlers['event:publish']!({ channel: 'c', data: 2 }, vi.fn())
+      await flush()
+
+      expect(afterWrite).toHaveBeenCalledWith(expect.objectContaining({ key: 'a:b', value: 1, connectionId: 'socket-a', socket, source: 'client' }))
+      expect(afterPublish).toHaveBeenCalledWith(expect.objectContaining({ channel: 'c', data: 2, connectionId: 'socket-a', source: 'client' }))
+    })
+
+    it('after hooks do not fire for denied calls and never fail or delay the ack', async () => {
+      const after = vi.fn()
+      hooks['nuxt-realtime:afterWrite'] = [after]
+      hooks['nuxt-realtime:afterPublish'] = [after]
+      hooks['nuxt-realtime:canWrite'] = [(ctx: { deny: () => void }) => ctx.deny()]
+      hooks['nuxt-realtime:canPublish'] = [(ctx: { deny: () => void }) => ctx.deny()]
+      await handlers['storage:set']!({ key: 'k', value: 1 }, vi.fn())
+      await handlers['event:publish']!({ channel: 'c', data: 1 }, vi.fn())
+      await flush()
+      expect(after).not.toHaveBeenCalled()
+
+      hooks['nuxt-realtime:canWrite'] = []
+      hooks['nuxt-realtime:afterWrite'] = [() => new Promise(() => {})]
+      const cb = vi.fn()
+      await handlers['storage:set']!({ key: 'k', value: 1 }, cb)
+      expect(cb).toHaveBeenCalledWith({ success: true, status: 'ok' })
+    })
+
+    it('guard shares the built-in rate limiter and denies a rejected socket', async () => {
+      limits = { maxEventsPerSecond: 2 }
+      await boot()
+      const { guard } = await import('../utils/context')
+      expect((await guard(socket as never, { kind: 'publish', name: 'c' })).allowed).toBe(true)
+      await handlers['event:publish']!({ channel: 'c', data: 1 }, vi.fn())
+      expect(await guard(socket as never, { kind: 'publish', name: 'c' })).toEqual({ allowed: false, reason: 'Rate limit exceeded' })
+
+      hooks['nuxt-realtime:identify'] = [(ctx: { reject: () => void }) => ctx.reject()]
+      limits = undefined
+      await boot()
+      ;(socket.handshake as { auth: object }).auth = { connectionId: 'c1' }
+      handlers = {}
+      connectionHandler(socket)
+      const { guard: guard2 } = await import('../utils/context')
+      expect((await guard2(socket as never, { kind: 'publish', name: 'c' })).allowed).toBe(false)
     })
   })
 

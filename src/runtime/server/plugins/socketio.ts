@@ -6,36 +6,20 @@ import { Server } from 'socket.io'
 import { defineEventHandler, getQuery, createError } from 'h3'
 import { createTransport } from '../utils/transport'
 import { createRealtimeLogger } from '../utils/logger'
-import { decide, type DecideHooks } from '../utils/decide'
+import { EVENT_CHANNEL, gateFor, publishEvent, registerSocket, runGate, setRealtimeContext, wildcardRooms, writeState } from '../utils/context'
 import { claimLock, getLockOwner, getLockOwnerInfo, getLockRoom, getLocksOwnedBy, getRoomKeys, releaseLock, touchLease } from '../utils/lock'
 import type { PubSubDriver } from '../utils/pubsub'
 import { createConnectionRegistry } from '../utils/connection-registry'
-import { DEFAULT_LIMITS, createRateLimiter, isOriginAllowed, isReservedKey as isReservedKeyWithin, isValidKey as isValidKeyWithin, isWithinSize, normalizeStorageKey, type RealtimeLimits } from '../utils/guards'
+import { DEFAULT_LIMITS, isOriginAllowed, isReservedKey as isReservedKeyWithin, isValidKey as isValidKeyWithin, isWithinSize, normalizeStorageKey, type RealtimeLimits } from '../utils/guards'
 import { getPresenceSnapshot, getRoomsForConnection as getPresenceRoomsForConnection, joinPresence, leavePresence } from '../utils/presence'
 import { getRoomsForConnection, isRoomMember, joinRoom, leaveRoom } from '../utils/room-registry'
 import type { LockClaimPayload, LockReleasePayload, LockRoomSnapshot, PresenceJoinPayload } from '../../types'
 import { devtoolsState, createEventLog, getConnectionSummaries, getStorageSnapshot, getLockSnapshot, getPresenceOverview, getRoomMembershipSnapshot, type DevtoolsEventType, type DevtoolsIoLike } from '../utils/devtools-state'
 
-const EVENT_CHANNEL = 'nuxt-realtime:events'
 const LEASE_PREFIX = '_lease:'
 
 function isValidTtl(value: unknown): value is number | undefined {
   return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0)
-}
-
-/**
- * Returns all Socket.IO room names that should receive an event published to `channel`.
- * Includes the exact channel room, all namespace-prefix wildcard rooms, and the global wildcard room.
- *
- * e.g. 'chat:room:message' → ['event:chat:room:message', 'event:chat:room:*', 'event:chat:*', 'event:*']
- */
-function wildcardRooms(channel: string): string[] {
-  const rooms: string[] = [`event:${channel}`, 'event:*']
-  const parts = channel.split(':')
-  for (let i = 1; i < parts.length; i++) {
-    rooms.push(`event:${parts.slice(0, i).join(':')}:*`)
-  }
-  return rooms
 }
 
 export default defineNitroPlugin(async (nitroApp) => {
@@ -126,6 +110,8 @@ export default defineNitroPlugin(async (nitroApp) => {
   // Never addressable from a socket event.
   const internal = useStorage('_nuxt-realtime')
   const registry = createConnectionRegistry(internal, { staleGraceMs })
+
+  setRealtimeContext({ io, hooks: nitroApp.hooks as never, limits, authRequired, pubsub, storage, internal, logger })
 
   // Cross-server sync: watch for writes from other server instances and broadcast
   // to locally subscribed Socket.IO clients. Drivers that don't support native
@@ -310,7 +296,8 @@ export default defineNitroPlugin(async (nitroApp) => {
     const presenceRooms = new Set<string>()
     const joinedRooms = new Set<string>()
     const writtenKeys = new Set<string>()
-    const withinRate = createRateLimiter(limits.maxEventsPerSecond)
+    // Shared with guard() so a custom event draws on the same rate limiter and identity.
+    const state = registerSocket(socket, { ready: identityReady, rejected: () => identityRejected, identity: () => identity, writtenKeys })
     const hasRoomCapacity = () => socket.rooms.size < limits.maxKeysPerSocket
 
     type Ack = (response?: unknown) => void
@@ -327,7 +314,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         const drop = (reason: string) => {
           if (deniedAck) ack?.(deniedAck(reason, payload))
         }
-        if (!withinRate()) {
+        if (!state.withinRate()) {
           logger.debug(`${event} dropped: rate limit exceeded for`, socket.id)
           drop('Rate limit exceeded')
           return
@@ -350,8 +337,7 @@ export default defineNitroPlugin(async (nitroApp) => {
     // Authorization gate: every hook registered under `name` votes (see decide.ts). Hooks see
     // the verified `user` and the `socket`. Without required auth the default is allow, so apps
     // opt in by registering a hook; with it, no hook means deny.
-    const gate = (name: string, ctx: object, defaultAllow = !authRequired) =>
-      decide(nitroApp.hooks as unknown as DecideHooks, name, { ...ctx, user: socket.data.user as unknown, socket }, defaultAllow, logger)
+    const gate = (name: string, ctx: object, defaultAllow?: boolean) => runGate(socket, name, ctx, defaultAllow)
 
     // Presence info / lock ownerInfo is client data. What gets stored and broadcast is the
     // projection: `ctx.info` starts as null under required auth (the client value is only
@@ -380,7 +366,7 @@ export default defineNitroPlugin(async (nitroApp) => {
     async function ensureRoomMembership(roomId: string, reuse = false): Promise<{ allowed: boolean, reason?: string }> {
       await identityReady
       if (reuse && allowedRooms.has(roomId)) return { allowed: true }
-      const verdict = await gate('nuxt-realtime:canJoinRoom', { roomId, connectionId: identity })
+      const verdict = await gateFor(socket, 'join', roomId)
       if (!verdict.allowed) {
         allowedRooms.delete(roomId)
         socket.leave(`room:${roomId}`)
@@ -440,16 +426,13 @@ export default defineNitroPlugin(async (nitroApp) => {
         callback?.({ success: false, error: 'Too many keys written by this connection' })
         return
       }
-      const verdict = await gate('nuxt-realtime:canWrite', { key: normalizedKey, value, connectionId: identity })
+      const verdict = await gateFor(socket, 'write', normalizedKey, value)
       if (!verdict.allowed) {
         callback?.(fail(verdict.reason ?? 'Not allowed to write this key'))
         return
       }
       try {
-        await storage.setItem(normalizedKey, value)
-        writtenKeys.add(normalizedKey)
-        await touchLease(internal, normalizedKey)
-        socket.to(`key:${normalizedKey}`).emit('storage:updated', { key: normalizedKey, value })
+        await writeState(normalizedKey, value, socket)
         record('storage:set', socket.id, normalizedKey)
         callback?.({ success: true, status: 'ok' })
       }
@@ -837,7 +820,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         callback?.(fail('Invalid event:subscribe payload'))
         return
       }
-      const verdict = await gate('nuxt-realtime:canSubscribe', { kind: 'event', name: channel, connectionId: identity })
+      const verdict = await gateFor(socket, 'subscribe', channel)
       if (!verdict.allowed) {
         callback?.(fail(verdict.reason ?? 'Not allowed to subscribe to this channel'))
         return
@@ -864,28 +847,13 @@ export default defineNitroPlugin(async (nitroApp) => {
       }
       try {
         await identityReady
-        const verdict = await gate('nuxt-realtime:canPublish', { channel, data, connectionId: identity })
+        const verdict = await gateFor(socket, 'publish', channel, data)
         if (!verdict.allowed) {
           callback?.(fail(verdict.reason ?? 'Not allowed to publish to this channel'))
           return
         }
 
-        // 1. Broadcast immediately to local subscribers (exact channel + wildcard rooms).
-        //    Passing an array to .to() causes Socket.IO to deduplicate recipients, so a
-        //    client subscribed to multiple matching rooms receives the event only once.
-        const rooms = wildcardRooms(channel)
-        if (includeSelf) {
-          io.to(rooms).emit('event:received', { channel, data })
-        }
-        else {
-          socket.to(rooms).emit('event:received', { channel, data })
-        }
-
-        // 2. Relay to other server instances via shared pub/sub
-        if (pubsub) {
-          await pubsub.publish(EVENT_CHANNEL, { channel, data, origin: pubsub.instanceId })
-        }
-
+        await publishEvent(channel, data, socket, includeSelf)
         record('event:publish', socket.id, channel)
         callback?.({ success: true })
       }

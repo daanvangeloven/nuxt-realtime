@@ -1,4 +1,4 @@
-import { defineNuxtModule, addPlugin, createResolver, addServerPlugin, addImportsDir, logger } from '@nuxt/kit'
+import { defineNuxtModule, addPlugin, createResolver, addServerPlugin, addServerImports, addImportsDir, logger } from '@nuxt/kit'
 import type { StorageMounts } from 'nitropack'
 import type { ServerOptions } from 'engine.io'
 import type { Server, Socket } from 'socket.io'
@@ -176,6 +176,20 @@ declare module 'nitropack' {
      * and stores nothing. Gate composition: see `nuxt-realtime:canJoinRoom`.
      */
     'nuxt-realtime:canWrite': (ctx: GateContext & { key: string, value: unknown, connectionId: string }) => void | Promise<void>
+
+    /**
+     * Called after a state write succeeded, from a client `storage:set` (`source: 'client'`, with
+     * `connectionId`, `socket` and `user`) or from `useRealtimeServer().setState` (`source:
+     * 'server'`). Never fires for a denied or failed write. It is not awaited before the client's
+     * ack and a throwing hook is only logged. `key` is the normalized key.
+     */
+    'nuxt-realtime:afterWrite': (ctx: { key: string, value: unknown, connectionId?: string, socket?: Socket, user?: unknown, source: 'client' | 'server' }) => void | Promise<void>
+
+    /**
+     * Called after an event was published, from a client `event:publish` or from
+     * `useRealtimeServer().publish`. Same guarantees as `nuxt-realtime:afterWrite`.
+     */
+    'nuxt-realtime:afterPublish': (ctx: { channel: string, data: unknown, connectionId?: string, socket?: Socket, user?: unknown, source: 'client' | 'server' }) => void | Promise<void>
 
     /**
      * Called once when a room's membership goes from 0 to 1, the natural place for
@@ -507,6 +521,13 @@ export default defineNuxtModule<ModuleOptions>({
 
     // Add server plugin for socket.io initialization
     addServerPlugin(resolver.resolve('./runtime/server/plugins/socketio'))
+
+    // `guard()` and `useRealtimeServer()` for server code, including other modules' Nitro plugins
+    const context = resolver.resolve('./runtime/server/utils/context')
+    addServerImports([
+      { name: 'guard', from: context },
+      { name: 'useRealtimeServer', from: context },
+    ])
 
     // Add client plugin
     addPlugin(resolver.resolve('./runtime/plugin.client'))
