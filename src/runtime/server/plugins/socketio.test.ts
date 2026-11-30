@@ -78,7 +78,7 @@ describe('serverOptions passthrough', () => {
   it('passes nuxtRealtime.socketio.serverOptions to the Engine constructor', async () => {
     const { default: pluginFactory } = await import('./socketio')
     const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined) },
+      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
       router: { use: vi.fn() },
     }
     await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
@@ -146,7 +146,7 @@ describe('custom socketio.path', () => {
   it('registers the router at the configured path instead of the hardcoded default', async () => {
     const { default: pluginFactory } = await import('./socketio')
     const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined) },
+      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
       router: { use: vi.fn() },
     }
     await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
@@ -211,7 +211,7 @@ describe('default socketio path', () => {
   it('registers the router at /socket.io/ when no path is configured', async () => {
     const { default: pluginFactory } = await import('./socketio')
     const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined) },
+      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
       router: { use: vi.fn() },
     }
     await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
@@ -974,7 +974,7 @@ describe('devtools instrumentation', () => {
     const { devtoolsState } = await import('../utils/devtools-state')
 
     const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined) },
+      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
       router: { use: vi.fn() },
     }
     await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
@@ -998,7 +998,7 @@ describe('devtools instrumentation', () => {
     const { devtoolsState } = await import('../utils/devtools-state')
 
     const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined) },
+      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
       router: { use: vi.fn() },
     }
     await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
@@ -1026,7 +1026,7 @@ describe('devtools instrumentation', () => {
     const { devtoolsState } = await import('../utils/devtools-state')
 
     const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined) },
+      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
       router: { use: vi.fn() },
     }
     await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
@@ -1036,6 +1036,7 @@ describe('devtools instrumentation', () => {
     const handlers: Record<string, ((...args: unknown[]) => unknown)[]> = {}
     const fakeSocket = {
       id: 'socket-abc',
+      data: {},
       rooms: new Set(['socket-abc']),
       join: vi.fn(),
       leave: vi.fn(),
@@ -1172,6 +1173,8 @@ describe('lock features: connectionId, rooms, ttl, meta, forceRelease', () => {
           (hookHandlers[name] ??= []).push(cb)
         },
         callHook,
+        callHookWith: (caller: (fns: Array<(...args: unknown[]) => unknown>, args: unknown[]) => unknown, name: string, ...args: unknown[]) =>
+          caller([...(hookHandlers[name] ?? [])], args),
       },
       router: { use: vi.fn() },
     }
@@ -1478,7 +1481,7 @@ describe('presence', () => {
 
     const { default: pluginFactory } = await import('./socketio')
     const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined) },
+      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
       router: { use: vi.fn() },
     }
     await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
@@ -1677,6 +1680,8 @@ describe('rooms', () => {
           (hookHandlers[name] ??= []).push(cb)
         },
         callHook,
+        callHookWith: (caller: (fns: Array<(...args: unknown[]) => unknown>, args: unknown[]) => unknown, name: string, ...args: unknown[]) =>
+          caller([...(hookHandlers[name] ?? [])], args),
       },
       router: { use: vi.fn() },
     }
@@ -1706,7 +1711,7 @@ describe('rooms', () => {
     expect(created).toEqual([{ roomId: 'project-42' }])
   })
 
-  it('re-joining a room you are already in does not re-fire roomCreated or re-run canJoinRoom', async () => {
+  it('re-joining a room you are already in does not re-fire roomCreated but re-runs canJoinRoom', async () => {
     const created: unknown[] = []
     const authChecks: unknown[] = []
     hookHandlers['nuxt-realtime:roomCreated'] = [(ctx: unknown) => {
@@ -1721,7 +1726,7 @@ describe('rooms', () => {
     await a.socket.handlers['room:join']![0]!('project-42', vi.fn())
 
     expect(created).toHaveLength(1)
-    expect(authChecks).toHaveLength(1)
+    expect(authChecks).toHaveLength(2)
   })
 
   it('nuxt-realtime:canJoinRoom denies by setting ctx.allow = false', async () => {
@@ -1745,7 +1750,7 @@ describe('rooms', () => {
     const callback = vi.fn()
     await a.socket.handlers['room:join']![0]!('project-42', callback)
 
-    expect(callback).toHaveBeenCalledWith({ success: false, error: 'Not allowed to join this room' })
+    expect(callback).toHaveBeenCalledWith({ success: false, error: 'Hook error' })
   })
 
   it('canJoinRoom denial also blocks presence:join and lock:claim(room)', async () => {

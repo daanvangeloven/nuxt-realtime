@@ -137,7 +137,7 @@ describe('useRealtimePresence', () => {
 
   it('join()/leave() round-trip explicitly', async () => {
     const { join, leave } = useRealtimePresence('project-42')
-    await join()
+    expect(await join()).toBe(true)
 
     const other = ioClient(`http://localhost:${serverPort}`)
     await new Promise<void>(resolve => other.on('connect', () => resolve()))

@@ -54,7 +54,7 @@ describe('storage:get/set/subscribe reject every internal prefix and invalid key
   }
   let connectionHandler: ((socket: unknown) => void) | undefined
   let handlers: Record<string, (...args: unknown[]) => unknown>
-  let fakeSocket: { emit: ReturnType<typeof vi.fn>, join: ReturnType<typeof vi.fn>, leave: ReturnType<typeof vi.fn>, to: ReturnType<typeof vi.fn>, on: ReturnType<typeof vi.fn>, rooms: Set<string>, id: string }
+  let fakeSocket: { emit: ReturnType<typeof vi.fn>, join: ReturnType<typeof vi.fn>, leave: ReturnType<typeof vi.fn>, to: ReturnType<typeof vi.fn>, on: ReturnType<typeof vi.fn>, rooms: Set<string>, id: string, data: Record<string, unknown> }
 
   beforeEach(async () => {
     vi.resetModules()
@@ -111,7 +111,7 @@ describe('storage:get/set/subscribe reject every internal prefix and invalid key
 
     const { default: pluginFactory } = await import('./socketio')
     const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined) },
+      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
       router: { use: vi.fn() },
     }
     await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
@@ -120,6 +120,7 @@ describe('storage:get/set/subscribe reject every internal prefix and invalid key
     fakeSocket = {
       id: 'socket-abc',
       rooms: new Set(['socket-abc']),
+      data: {},
       join: vi.fn(),
       leave: vi.fn(),
       emit: vi.fn(),
@@ -175,7 +176,7 @@ describe('storage:get/set/subscribe still work for ordinary, non-underscore-pref
   }
   let connectionHandler: ((socket: unknown) => void) | undefined
   let handlers: Record<string, (...args: unknown[]) => unknown>
-  let fakeSocket: { emit: ReturnType<typeof vi.fn>, join: ReturnType<typeof vi.fn>, leave: ReturnType<typeof vi.fn>, to: ReturnType<typeof vi.fn>, on: ReturnType<typeof vi.fn>, rooms: Set<string>, id: string }
+  let fakeSocket: { emit: ReturnType<typeof vi.fn>, join: ReturnType<typeof vi.fn>, leave: ReturnType<typeof vi.fn>, to: ReturnType<typeof vi.fn>, on: ReturnType<typeof vi.fn>, rooms: Set<string>, id: string, data: Record<string, unknown> }
 
   // 'user_prefs': underscore mid-string is fine, only a leading '_' is reserved.
   const VALID_KEYS = ['counter', 'user_prefs', 'chat:room:1', 'room:abc:doc']
@@ -235,7 +236,7 @@ describe('storage:get/set/subscribe still work for ordinary, non-underscore-pref
 
     const { default: pluginFactory } = await import('./socketio')
     const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined) },
+      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
       router: { use: vi.fn() },
     }
     await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
@@ -244,6 +245,7 @@ describe('storage:get/set/subscribe still work for ordinary, non-underscore-pref
     fakeSocket = {
       id: 'socket-abc',
       rooms: new Set(['socket-abc']),
+      data: {},
       join: vi.fn(),
       leave: vi.fn(),
       emit: vi.fn(),
@@ -360,7 +362,7 @@ describe('mount isolation: a client cannot forge module state through storage:se
 
     const { default: pluginFactory } = await import('./socketio')
     const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined) },
+      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined), callHookWith: (caller: (fns: never[], args: unknown[]) => unknown, _name: string, ...args: unknown[]) => caller([], args) },
       router: { use: vi.fn() },
     }
     await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
@@ -484,6 +486,8 @@ describe('cleanup job releases idle locks through releaseLock(), not just the le
           (hookHandlers[name] ??= []).push(cb)
         },
         callHook,
+        callHookWith: (caller: (fns: Array<(...args: unknown[]) => unknown>, args: unknown[]) => unknown, name: string, ...args: unknown[]) =>
+          caller([...(hookHandlers[name] ?? [])], args),
       },
       router: { use: vi.fn() },
     }

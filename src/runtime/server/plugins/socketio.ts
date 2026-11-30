@@ -6,6 +6,7 @@ import { Server } from 'socket.io'
 import { defineEventHandler, getQuery, createError } from 'h3'
 import { createTransport } from '../utils/transport'
 import { createRealtimeLogger } from '../utils/logger'
+import { decide, type DecideHooks } from '../utils/decide'
 import { claimLock, getLockOwner, getLockOwnerInfo, getLockRoom, getLocksOwnedBy, getRoomKeys, releaseLock, touchLease } from '../utils/lock'
 import type { PubSubDriver } from '../utils/pubsub'
 import { createConnectionRegistry } from '../utils/connection-registry'
@@ -313,20 +314,32 @@ export default defineNitroPlugin(async (nitroApp) => {
     const hasRoomCapacity = () => socket.rooms.size < limits.maxKeysPerSocket
 
     type Ack = (response?: unknown) => void
+    type DeniedAck = (reason: string, payload: unknown) => unknown
+    const fail = (error: string) => ({ success: false, error })
     // Every client event goes through here: a malformed payload (null, a primitive) or a missing
     // or non-function ack must never become an unhandled rejection, which would crash a Node
     // process that isn't running behind Nitro's own handler. Also the per-socket rate limit.
-    const on = <P>(event: string, handler: (payload: P, callback?: Ack) => unknown) => {
+    // A dropped message still answers a client that passed an ack, in the event's own failure
+    // shape (`deniedAck`), so the client's promise never hangs.
+    const on = <P>(event: string, handler: (payload: P, callback?: Ack) => unknown, deniedAck?: DeniedAck) => {
       socket.on(event, async (payload: P, callback?: unknown) => {
+        const ack = typeof callback === 'function' ? callback as Ack : undefined
+        const drop = (reason: string) => {
+          if (deniedAck) ack?.(deniedAck(reason, payload))
+        }
         if (!withinRate()) {
           logger.debug(`${event} dropped: rate limit exceeded for`, socket.id)
+          drop('Rate limit exceeded')
           return
         }
         try {
           // No handler may act before identification finished, or after it was rejected.
           await identityReady
-          if (identityRejected) return
-          await handler(payload, typeof callback === 'function' ? callback as Ack : undefined)
+          if (identityRejected) {
+            drop('Connection rejected')
+            return
+          }
+          await handler(payload, ack)
         }
         catch (error) {
           logger.debug(`${event} rejected a malformed request:`, error)
@@ -334,39 +347,31 @@ export default defineNitroPlugin(async (nitroApp) => {
       })
     }
 
-    // Subscribe/publish authorization. Default is allow, like canJoinRoom, so apps opt in by
-    // registering a hook. A hook that throws fails closed.
-    async function runAuthHook(name: string, ctx: { allow: boolean }, call: () => unknown): Promise<boolean> {
-      try {
-        await call()
-      }
-      catch (error) {
-        logger.error(`${name} hook failed:`, error)
-        ctx.allow = false
-      }
-      return ctx.allow
-    }
+    // Authorization gate: every hook registered under `name` votes (see decide.ts). Hooks see
+    // the verified `user` and the `socket`. Without required auth the default is allow, so apps
+    // opt in by registering a hook; with it, no hook means deny.
+    const gate = (name: string, ctx: object, defaultAllow = !authRequired) =>
+      decide(nitroApp.hooks as unknown as DecideHooks, name, { ...ctx, user: socket.data.user as unknown, socket }, defaultAllow, logger)
 
-    // The single per-room auth checkpoint, shared by room:join, presence:join, and
-    // lock:claim(room). A connection only ever passes nuxt-realtime:canJoinRoom once per
-    // room, the first time it touches that room via any of the three. Returns whether the
-    // caller is (or already was) a member.
-    async function ensureRoomMembership(roomId: string): Promise<boolean> {
+    // Per-socket record of rooms this connection was allowed into, so lock:claim(room) doesn't
+    // re-run canJoinRoom for a room it just joined. Cleared on leave and by a later deny.
+    const allowedRooms = new Set<string>()
+
+    // The per-room auth checkpoint, shared by room:join, presence:join, presence:subscribeRoom,
+    // lock:subscribeRoom and lock:claim(room). canJoinRoom runs on every explicit join (so a
+    // revoked permission bites on the next reconnect, when clients re-join); lock:claim only
+    // reuses an earlier allow (`reuse`).
+    async function ensureRoomMembership(roomId: string, reuse = false): Promise<{ allowed: boolean, reason?: string }> {
       await identityReady
-      const alreadyMember = await isRoomMember(internal, roomId, identity)
-      if (!alreadyMember) {
-        const ctx = { roomId, connectionId: identity, socket, allow: true }
-        try {
-          await nitroApp.hooks.callHook('nuxt-realtime:canJoinRoom', ctx)
-        }
-        catch (error) {
-          logger.error('nuxt-realtime:canJoinRoom hook failed:', error)
-          // A registered hook that throws is a bug in the host app, not "no hook registered":
-          // fail closed rather than silently falling through to the allow-by-default behavior.
-          ctx.allow = false
-        }
-        if (!ctx.allow) return false
-
+      if (reuse && allowedRooms.has(roomId)) return { allowed: true }
+      const verdict = await gate('nuxt-realtime:canJoinRoom', { roomId, connectionId: identity })
+      if (!verdict.allowed) {
+        allowedRooms.delete(roomId)
+        socket.leave(`room:${roomId}`)
+        return verdict
+      }
+      allowedRooms.add(roomId)
+      if (!(await isRoomMember(internal, roomId, identity))) {
         const { firstMember } = await joinRoom(internal, roomId, identity)
         if (firstMember) {
           await nitroApp.hooks.callHook('nuxt-realtime:roomCreated', { roomId })
@@ -378,7 +383,7 @@ export default defineNitroPlugin(async (nitroApp) => {
       // new socket instance, or it'll never actually receive this room's broadcasts.
       joinedRooms.add(roomId)
       socket.join(`room:${roomId}`)
-      return true
+      return verdict
     }
 
     // Storage operations
@@ -388,14 +393,19 @@ export default defineNitroPlugin(async (nitroApp) => {
         callback?.(null)
         return
       }
+      const normalizedKey = normalizeStorageKey(key)
+      if (!(await gate('nuxt-realtime:canSubscribe', { kind: 'state', name: normalizedKey, connectionId: identity })).allowed) {
+        callback?.(null)
+        return
+      }
       try {
-        callback?.(await storage.getItem(normalizeStorageKey(key)))
+        callback?.(await storage.getItem(normalizedKey))
       }
       catch (error) {
         logger.error('Storage get error:', error)
         callback?.(null)
       }
-    })
+    }, () => null)
 
     on('storage:set', async ({ key, value }: { key: string, value: StorageValue }, callback) => {
       if (isReservedKey(key)) {
@@ -414,6 +424,11 @@ export default defineNitroPlugin(async (nitroApp) => {
         callback?.({ success: false, error: 'Too many keys written by this connection' })
         return
       }
+      const verdict = await gate('nuxt-realtime:canWrite', { key: normalizedKey, value, connectionId: identity })
+      if (!verdict.allowed) {
+        callback?.(fail(verdict.reason ?? 'Not allowed to write this key'))
+        return
+      }
       try {
         await storage.setItem(normalizedKey, value)
         writtenKeys.add(normalizedKey)
@@ -426,24 +441,34 @@ export default defineNitroPlugin(async (nitroApp) => {
         logger.error('Storage set error:', error)
         callback?.({ success: false, error: 'Error while updating storage value' })
       }
-    })
+    }, fail)
 
-    on('storage:subscribe', async (key: string) => {
+    on('storage:subscribe', async (key: string, callback) => {
       if (isReservedKey(key)) {
         warnReservedKey('storage:subscribe', key)
+        callback?.(fail('Key is reserved for internal use'))
         return
       }
       const normalizedKey = normalizeStorageKey(key)
-      if (!socket.rooms.has(`key:${normalizedKey}`) && !hasRoomCapacity()) return
+      const verdict = await gate('nuxt-realtime:canSubscribe', { kind: 'state', name: normalizedKey, connectionId: identity })
+      if (!verdict.allowed) {
+        callback?.(fail(verdict.reason ?? 'Not allowed to subscribe to this key'))
+        return
+      }
+      if (!socket.rooms.has(`key:${normalizedKey}`) && !hasRoomCapacity()) {
+        callback?.(fail('Too many subscriptions on this connection'))
+        return
+      }
       socket.join(`key:${normalizedKey}`)
       record('storage:subscribe', socket.id, normalizedKey)
+      callback?.({ success: true })
       try {
         await touchLease(internal, normalizedKey)
       }
       catch (error) {
         logger.error('Lease touch error on subscribe:', error)
       }
-    })
+    }, fail)
 
     on('storage:unsubscribe', (key: string) => {
       if (isReservedKey(key)) return
@@ -473,11 +498,19 @@ export default defineNitroPlugin(async (nitroApp) => {
         return
       }
       try {
-        if (room && !(await ensureRoomMembership(room))) {
-          if (callback) {
-            callback({ success: false, owned: false, error: 'Not allowed to join this room' })
+        if (room) {
+          const verdict = await ensureRoomMembership(room, true)
+          if (!verdict.allowed) {
+            callback?.({ success: false, owned: false, error: verdict.reason ?? 'Not allowed to join this room' })
+            return
           }
-          return
+        }
+        else {
+          const verdict = await gate('nuxt-realtime:canSubscribe', { kind: 'lock', name: key, connectionId: identity })
+          if (!verdict.allowed) {
+            callback?.({ success: false, owned: false, error: verdict.reason ?? 'Not allowed to claim this lock' })
+            return
+          }
         }
         await identityReady
         const owned = await claimLock(internal, key, identity, ownerInfo, { room, ttl: ttl ?? defaultTtl })
@@ -498,7 +531,7 @@ export default defineNitroPlugin(async (nitroApp) => {
           callback({ success: false, owned: false, error: 'Error while claiming lock' })
         }
       }
-    })
+    }, error => ({ success: false, owned: false, error }))
 
     on('lock:release', async ({ key, changed, meta }: LockReleasePayload, callback) => {
       if (!isValidKey(key)) {
@@ -526,7 +559,7 @@ export default defineNitroPlugin(async (nitroApp) => {
           callback({ success: false, error: 'Error while releasing lock' })
         }
       }
-    })
+    }, fail)
 
     on('lock:subscribe', async (key: string, callback) => {
       if (!isValidKey(key)) {
@@ -534,8 +567,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         return
       }
       await identityReady
-      const ctx = { kind: 'lock' as const, name: key, connectionId: identity, socket, allow: true }
-      if (!(await runAuthHook('nuxt-realtime:canSubscribe', ctx, () => nitroApp.hooks.callHook('nuxt-realtime:canSubscribe', ctx))) || (!socket.rooms.has(`lock:${key}`) && !hasRoomCapacity())) {
+      if (!(await gate('nuxt-realtime:canSubscribe', { kind: 'lock', name: key, connectionId: identity })).allowed || (!socket.rooms.has(`lock:${key}`) && !hasRoomCapacity())) {
         callback?.({ key, owner: null, ownerInfo: null })
         return
       }
@@ -553,7 +585,7 @@ export default defineNitroPlugin(async (nitroApp) => {
           callback({ key, owner: null, ownerInfo: null })
         }
       }
-    })
+    }, (_reason, key) => ({ key, owner: null, ownerInfo: null }))
 
     on('lock:unsubscribe', (key: string) => {
       if (!isValidKey(key)) return
@@ -565,7 +597,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         // Same authorization checkpoint as the write paths (room:join, presence:join,
         // lock:claim(room)): without it any connected client could guess a room id and read
         // every lock's owner + ownerInfo in it, which commonly carries app user data.
-        if (!isValidKey(room) || !(await ensureRoomMembership(room))) {
+        if (!isValidKey(room) || !(await ensureRoomMembership(room)).allowed) {
           if (callback) callback({})
           return
         }
@@ -584,7 +616,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         logger.error('Lock subscribeRoom error:', error)
         if (callback) callback({})
       }
-    })
+    }, () => ({}))
 
     on('lock:unsubscribeRoom', (room: string) => {
       if (!isValidKey(room)) return
@@ -599,15 +631,14 @@ export default defineNitroPlugin(async (nitroApp) => {
       try {
         await identityReady
         const currentOwner = await getLockOwner(internal, key)
-        const ctx = { key, connectionId: identity, currentOwner, allow: false }
-        await nitroApp.hooks.callHook('nuxt-realtime:canForceRelease', ctx)
+        const verdict = await gate('nuxt-realtime:canForceRelease', { key, connectionId: identity, currentOwner }, false)
 
         if (currentOwner === null) {
           if (callback) callback({ success: false, error: 'Lock is not held' })
           return
         }
-        if (!ctx.allow) {
-          if (callback) callback({ success: false, error: 'Force-release is disabled' })
+        if (!verdict.allowed) {
+          if (callback) callback({ success: false, error: verdict.reason ?? 'Force-release is disabled' })
           return
         }
 
@@ -625,7 +656,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         logger.error('Lock force-release error:', error)
         if (callback) callback({ success: false, error: 'Error while force-releasing lock' })
       }
-    })
+    }, fail)
 
     // Presence operations: "who's currently in room X", independent of whether they hold a
     // lock. Reuses the same opaque room string locks tag with; no new grouping concept.
@@ -635,8 +666,9 @@ export default defineNitroPlugin(async (nitroApp) => {
         return
       }
       try {
-        if (!(await ensureRoomMembership(room))) {
-          if (callback) callback({ success: false, error: 'Not allowed to join this room' })
+        const verdict = await ensureRoomMembership(room)
+        if (!verdict.allowed) {
+          if (callback) callback(fail(verdict.reason ?? 'Not allowed to join this room'))
           return
         }
         await joinPresence(internal, room, identity, info ?? null)
@@ -650,7 +682,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         logger.error('Presence join error:', error)
         if (callback) callback({ success: false })
       }
-    })
+    }, fail)
 
     on('presence:leave', async ({ room }: { room: string }, callback) => {
       if (!isValidKey(room)) {
@@ -672,14 +704,14 @@ export default defineNitroPlugin(async (nitroApp) => {
         logger.error('Presence leave error:', error)
         if (callback) callback({ success: false })
       }
-    })
+    }, fail)
 
     on('presence:subscribeRoom', async (room: string, callback) => {
       try {
         // Same authorization checkpoint as the write paths: without it any connected client
         // could guess a room id and read every member's id + info, which commonly carries app
         // user data.
-        if (!isValidKey(room) || !(await ensureRoomMembership(room))) {
+        if (!isValidKey(room) || !(await ensureRoomMembership(room)).allowed) {
           if (callback) callback({})
           return
         }
@@ -691,7 +723,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         logger.error('Presence subscribeRoom error:', error)
         if (callback) callback({})
       }
-    })
+    }, () => ({}))
 
     // Room membership: the explicit version of what presence:join/lock:claim(room) already
     // do implicitly via ensureRoomMembership. Scopes state/events client-side (see
@@ -702,19 +734,19 @@ export default defineNitroPlugin(async (nitroApp) => {
         return
       }
       try {
-        const allowed = await ensureRoomMembership(roomId)
-        if (allowed) {
+        const verdict = await ensureRoomMembership(roomId)
+        if (verdict.allowed) {
           record('room:join', socket.id, roomId)
         }
         if (callback) {
-          callback(allowed ? { success: true } : { success: false, error: 'Not allowed to join this room' })
+          callback(verdict.allowed ? { success: true } : fail(verdict.reason ?? 'Not allowed to join this room'))
         }
       }
       catch (error) {
         logger.error('Room join error:', error)
         if (callback) callback({ success: false, error: 'Error while joining room' })
       }
-    })
+    }, fail)
 
     on('room:leave', async (roomId: string, callback) => {
       if (!isValidKey(roomId)) {
@@ -725,6 +757,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         await identityReady
         const { left, nowEmpty } = await leaveRoom(internal, roomId, identity)
         joinedRooms.delete(roomId)
+        allowedRooms.delete(roomId)
         socket.leave(`room:${roomId}`)
         if (left) {
           record('room:leave', socket.id, roomId)
@@ -738,7 +771,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         logger.error('Room leave error:', error)
         if (callback) callback({ success: false, error: 'Error while leaving room' })
       }
-    })
+    }, fail)
 
     socket.on('disconnect', async () => {
       try {
@@ -781,15 +814,24 @@ export default defineNitroPlugin(async (nitroApp) => {
     })
 
     // Event pub/sub operations
-    on('event:subscribe', async (channel: string) => {
-      if (!isValidKey(channel)) return
-      await identityReady
-      const ctx = { kind: 'event' as const, name: channel, connectionId: identity, socket, allow: true }
-      if (!(await runAuthHook('nuxt-realtime:canSubscribe', ctx, () => nitroApp.hooks.callHook('nuxt-realtime:canSubscribe', ctx)))) return
-      if (!socket.rooms.has(`event:${channel}`) && !hasRoomCapacity()) return
+    on('event:subscribe', async (channel: string, callback) => {
+      if (!isValidKey(channel)) {
+        callback?.(fail('Invalid event:subscribe payload'))
+        return
+      }
+      const verdict = await gate('nuxt-realtime:canSubscribe', { kind: 'event', name: channel, connectionId: identity })
+      if (!verdict.allowed) {
+        callback?.(fail(verdict.reason ?? 'Not allowed to subscribe to this channel'))
+        return
+      }
+      if (!socket.rooms.has(`event:${channel}`) && !hasRoomCapacity()) {
+        callback?.(fail('Too many subscriptions on this connection'))
+        return
+      }
       socket.join(`event:${channel}`)
       record('event:subscribe', socket.id, channel)
-    })
+      callback?.({ success: true })
+    }, fail)
 
     on('event:unsubscribe', (channel: string) => {
       if (!isValidKey(channel)) return
@@ -804,9 +846,9 @@ export default defineNitroPlugin(async (nitroApp) => {
       }
       try {
         await identityReady
-        const ctx = { channel, data, connectionId: identity, socket, allow: true }
-        if (!(await runAuthHook('nuxt-realtime:canPublish', ctx, () => nitroApp.hooks.callHook('nuxt-realtime:canPublish', ctx)))) {
-          callback?.({ success: false, error: 'Not allowed to publish to this channel' })
+        const verdict = await gate('nuxt-realtime:canPublish', { channel, data, connectionId: identity })
+        if (!verdict.allowed) {
+          callback?.(fail(verdict.reason ?? 'Not allowed to publish to this channel'))
           return
         }
 
@@ -833,7 +875,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         logger.error('Event publish error:', error)
         callback?.({ success: false, error: 'Error while publishing event' })
       }
-    })
+    }, fail)
   })
 
   // One-time migration: purge leftover internal keys (`_lock:`, `_conn:`, etc.) that pre-0.3

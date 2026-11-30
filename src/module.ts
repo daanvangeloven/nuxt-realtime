@@ -7,6 +7,16 @@ import type { IncomingMessage } from 'node:http'
 import type { ReactiveRedisDriverOptions } from './drivers/redis'
 import type { RealtimeLimits } from './runtime/server/utils/guards'
 
+/** Shared by every gate hook: `user` is the verified `socket.data.user`. */
+interface GateContext {
+  user: unknown
+  socket: Socket
+  /** Vote deny; any deny wins regardless of registration order. */
+  deny: (reason?: string) => void
+  /** `false` denies, `true` allows; starts `undefined` (abstain). */
+  allow?: boolean
+}
+
 declare module 'nitropack' {
   interface NitroRuntimeHooks {
     /**
@@ -82,8 +92,8 @@ declare module 'nitropack' {
 
     /**
      * Called before honoring a `lock:forceRelease` request. Set `ctx.allow = true`
-     * to permit it; force-release is denied by default when no handler is
-     * registered, or when the handler leaves `ctx.allow` as `false`.
+     * to permit it; force-release is always denied unless a hook allows it (and no hook
+     * denies). Gate composition: see `nuxt-realtime:canJoinRoom`.
      *
      * @example
      * ```ts
@@ -95,14 +105,19 @@ declare module 'nitropack' {
      * })
      * ```
      */
-    'nuxt-realtime:canForceRelease': (ctx: { key: string, connectionId: string | undefined, currentOwner: string | null, allow: boolean }) => void | Promise<void>
+    'nuxt-realtime:canForceRelease': (ctx: GateContext & { key: string, connectionId: string | undefined, currentOwner: string | null }) => void | Promise<void>
 
     /**
-     * Called before a connection joins a room for the first time (via `room:join`,
-     * `presence:join`, or `lock:claim` with a `room`), the single checkpoint for per-room
-     * auth, instead of gating every handler individually. Allowed by default (unlike
-     * `nuxt-realtime:canForceRelease`, joining a room isn't inherently privileged); set
-     * `ctx.allow = false` to deny. Not re-run for a connection that's already a member.
+     * Called on every explicit room join (`room:join`, `presence:join`, `presence:subscribeRoom`,
+     * `lock:subscribeRoom`; `lock:claim` with a `room` reuses an earlier allow), the single
+     * checkpoint for per-room auth. Clients re-join on reconnect, so a revoked permission takes
+     * effect then.
+     *
+     * Gate composition (shared by `canJoinRoom`, `canSubscribe`, `canPublish`, `canWrite`,
+     * `canForceRelease`): every registered hook runs with its own copy of `ctx` and votes. A hook
+     * denies with `ctx.deny(reason)` or `ctx.allow = false`, allows with `ctx.allow = true`, or
+     * abstains (`ctx.allow` starts `undefined`). Any deny wins, else any allow, else the default:
+     * allow, or deny when `auth: 'required'`. A hook that throws denies.
      *
      * @example
      * ```ts
@@ -114,13 +129,14 @@ declare module 'nitropack' {
      * })
      * ```
      */
-    'nuxt-realtime:canJoinRoom': (ctx: { roomId: string, connectionId: string, socket: Socket, allow: boolean }) => void | Promise<void>
+    'nuxt-realtime:canJoinRoom': (ctx: GateContext & { roomId: string, connectionId: string }) => void | Promise<void>
 
     /**
      * Called before a connection subscribes to an event channel (`event:subscribe`, including
-     * the `event:*` wildcards) or a lock (`lock:subscribe`). Allowed by default; set
-     * `ctx.allow = false` to deny. A hook that throws denies. Without a hook any client can read
-     * every event and every lock owner, so register one if channels carry anything private.
+     * the `event:*` wildcards), a lock (`lock:subscribe`, or a plain `lock:claim` without a
+     * `room`) or a state key (`storage:get`, `storage:subscribe`, `kind: 'state'`). Gate
+     * composition: see `nuxt-realtime:canJoinRoom`. Without a hook (and without
+     * `auth: 'required'`) any client can read every event, lock owner and state key.
      *
      * @example
      * ```ts
@@ -129,13 +145,20 @@ declare module 'nitropack' {
      * })
      * ```
      */
-    'nuxt-realtime:canSubscribe': (ctx: { kind: 'event' | 'lock', name: string, connectionId: string, socket: Socket, allow: boolean }) => void | Promise<void>
+    'nuxt-realtime:canSubscribe': (ctx: GateContext & { kind: 'event' | 'lock' | 'state', name: string, connectionId: string }) => void | Promise<void>
 
     /**
-     * Called before an `event:publish` is broadcast. Allowed by default; set `ctx.allow = false`
-     * to deny. A hook that throws denies.
+     * Called before an `event:publish` is broadcast. Gate composition: see
+     * `nuxt-realtime:canJoinRoom`.
      */
-    'nuxt-realtime:canPublish': (ctx: { channel: string, data: unknown, connectionId: string, socket: Socket, allow: boolean }) => void | Promise<void>
+    'nuxt-realtime:canPublish': (ctx: GateContext & { channel: string, data: unknown, connectionId: string }) => void | Promise<void>
+
+    /**
+     * Called before a `storage:set` is stored and broadcast, after the reserved-key, size and
+     * key-count checks. `ctx.key` is the normalized key. A deny acks `{ success: false, error }`
+     * and stores nothing. Gate composition: see `nuxt-realtime:canJoinRoom`.
+     */
+    'nuxt-realtime:canWrite': (ctx: GateContext & { key: string, value: unknown, connectionId: string }) => void | Promise<void>
 
     /**
      * Called once when a room's membership goes from 0 to 1, the natural place for

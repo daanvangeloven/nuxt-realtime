@@ -17,9 +17,10 @@ export interface UseRealtimePresenceReturn<TInfo> {
   members: Readonly<Ref<Record<string, TInfo>>>
 
   /**
-   * Joins the room with the `info` given to this composable. No-op without `#app` (SSR).
+   * Joins the room with the `info` given to this composable. Resolves `true` when the server
+   * accepted, `false` when it denied. No-op (`false`) without `#app` (SSR).
    */
-  join: () => Promise<void>
+  join: () => Promise<boolean>
 
   /**
    * Leaves the room. Resolves once the server has acknowledged.
@@ -46,10 +47,10 @@ export function useRealtimePresence<TInfo = unknown>(room: string, options: UseR
     }
   }
 
-  const join = (): Promise<void> => {
-    if (!socket) return Promise.resolve()
+  const join = (): Promise<boolean> => {
+    if (!socket) return Promise.resolve(false)
     return new Promise((resolve) => {
-      socket!.emit('presence:join', { room, info: options.info }, () => resolve())
+      socket!.emit('presence:join', { room, info: options.info }, (response?: { success?: boolean }) => resolve(response?.success === true))
     })
   }
 
