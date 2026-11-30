@@ -353,6 +353,22 @@ export default defineNitroPlugin(async (nitroApp) => {
     const gate = (name: string, ctx: object, defaultAllow = !authRequired) =>
       decide(nitroApp.hooks as unknown as DecideHooks, name, { ...ctx, user: socket.data.user as unknown, socket }, defaultAllow, logger)
 
+    // Presence info / lock ownerInfo is client data. What gets stored and broadcast is the
+    // projection: `ctx.info` starts as null under required auth (the client value is only
+    // visible to hooks as `clientInfo`), or as the client value otherwise. A transform, not a
+    // gate, so one shared ctx and plain callHook.
+    const project = async (kind: 'presence' | 'lock', target: { room?: string, key?: string }, clientInfo: unknown): Promise<unknown> => {
+      const ctx = { kind, ...target, user: socket.data.user as unknown, connectionId: identity, socket, clientInfo, info: authRequired ? null : clientInfo }
+      try {
+        await nitroApp.hooks.callHook('nuxt-realtime:project', ctx)
+      }
+      catch (error) {
+        logger.error('nuxt-realtime:project hook error:', error)
+        return null
+      }
+      return ctx.info
+    }
+
     // Per-socket record of rooms this connection was allowed into, so lock:claim(room) doesn't
     // re-run canJoinRoom for a room it just joined. Cleared on leave and by a later deny.
     const allowedRooms = new Set<string>()
@@ -513,12 +529,13 @@ export default defineNitroPlugin(async (nitroApp) => {
           }
         }
         await identityReady
-        const owned = await claimLock(internal, key, identity, ownerInfo, { room, ttl: ttl ?? defaultTtl })
+        const projectedInfo = await project('lock', { key, room }, ownerInfo)
+        const owned = await claimLock(internal, key, identity, projectedInfo, { room, ttl: ttl ?? defaultTtl })
         if (owned) {
           ownedLocks.add(key)
           const rooms = [`lock:${key}`]
           if (room) rooms.push(`lockroom:${room}`)
-          socket.to(rooms).emit('lock:changed', { key, owner: identity, ownerInfo: ownerInfo ?? null, room })
+          socket.to(rooms).emit('lock:changed', { key, owner: identity, ownerInfo: projectedInfo ?? null, room })
           record('lock:claim', socket.id, key)
         }
         if (callback) {
@@ -671,10 +688,11 @@ export default defineNitroPlugin(async (nitroApp) => {
           if (callback) callback(fail(verdict.reason ?? 'Not allowed to join this room'))
           return
         }
-        await joinPresence(internal, room, identity, info ?? null)
+        const projectedInfo = await project('presence', { room }, info)
+        await joinPresence(internal, room, identity, projectedInfo ?? null)
         presenceRooms.add(room)
         socket.join(`presence:${room}`)
-        socket.to(`presence:${room}`).emit('presence:changed', { room, connectionId: identity, info: info ?? null })
+        socket.to(`presence:${room}`).emit('presence:changed', { room, connectionId: identity, info: projectedInfo ?? null })
         record('presence:join', socket.id, room)
         if (callback) callback({ success: true })
       }

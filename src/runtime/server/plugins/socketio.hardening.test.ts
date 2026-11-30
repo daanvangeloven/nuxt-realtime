@@ -445,6 +445,101 @@ describe('socketio plugin hardening', () => {
     })
   })
 
+  describe('presence/lock projection', () => {
+    const spoof = { user: { id: 'evil' }, connectionId: 'evil-id', owner: 'evil-owner', ownerInfo: 'evil', secret: 's' }
+    const allowAll = (ctx: { allow?: boolean }) => {
+      ctx.allow = true
+    }
+
+    it('with auth off and no hook, client info is stored and broadcast as before', async () => {
+      await handlers['presence:join']!({ room: 'r', info: { n: 1 } }, vi.fn())
+      await handlers['lock:claim']!({ key: 'k', ownerInfo: { n: 2 } }, vi.fn())
+      expect(toEmit).toHaveBeenCalledWith('presence:changed', { room: 'r', connectionId: 'socket-a', info: { n: 1 } })
+      expect(toEmit).toHaveBeenCalledWith('lock:changed', { key: 'k', owner: 'socket-a', ownerInfo: { n: 2 }, room: undefined })
+      expect(await internal.getItem('_lockinfo:k')).toEqual({ n: 2 })
+    })
+
+    it('auth off: a hook can rewrite info, and snapshots match the broadcast', async () => {
+      hooks['nuxt-realtime:project'] = [(ctx: { clientInfo: { n: number }, info: unknown }) => {
+        ctx.info = { n: ctx.clientInfo.n, extra: true }
+      }]
+      await handlers['presence:join']!({ room: 'r', info: { n: 1, junk: 'x' } }, vi.fn())
+      const snap = vi.fn()
+      await handlers['presence:subscribeRoom']!('r', snap)
+      expect(snap).toHaveBeenCalledWith({ 'socket-a': { n: 1, extra: true } })
+      expect(toEmit).toHaveBeenCalledWith('presence:changed', { room: 'r', connectionId: 'socket-a', info: { n: 1, extra: true } })
+    })
+
+    describe('auth required', () => {
+      beforeEach(async () => {
+        auth = 'required'
+        hooks['nuxt-realtime:canJoinRoom'] = [allowAll]
+        hooks['nuxt-realtime:canSubscribe'] = [allowAll]
+        hooks['nuxt-realtime:canPublish'] = [allowAll]
+        hooks['nuxt-realtime:canWrite'] = [allowAll]
+        await boot()
+      })
+
+      it('defaults info to null and never exposes client data', async () => {
+        await handlers['presence:join']!({ room: 'r', info: spoof }, vi.fn())
+        await handlers['lock:claim']!({ key: 'k', ownerInfo: spoof }, vi.fn())
+        expect(toEmit).toHaveBeenCalledWith('presence:changed', { room: 'r', connectionId: 'socket-a', info: null })
+        expect(toEmit).toHaveBeenCalledWith('lock:changed', { key: 'k', owner: 'socket-a', ownerInfo: null, room: undefined })
+        expect(await internal.getItem('_lockinfo:k')).toBeNull()
+        const snap = vi.fn()
+        await handlers['presence:subscribeRoom']!('r', snap)
+        expect(snap).toHaveBeenCalledWith({ 'socket-a': null })
+      })
+
+      it('only hook fields reach storage, with untrusted input as clientInfo', async () => {
+        const seen: unknown[] = []
+        hooks['nuxt-realtime:project'] = [(ctx: { kind: string, clientInfo: unknown, user: { id: string }, info: unknown }) => {
+          seen.push(ctx.clientInfo)
+          ctx.info = { kind: ctx.kind, id: ctx.user.id }
+        }]
+        await handlers['lock:claim']!({ key: 'k', ownerInfo: spoof, room: 'r' }, vi.fn())
+        expect(await internal.getItem('_lockinfo:k')).toEqual({ kind: 'lock', id: 'u1' })
+        expect(seen).toEqual([spoof])
+        const snap = vi.fn()
+        await handlers['lock:subscribeRoom']!('r', snap)
+        expect(snap.mock.calls[0]![0].k.ownerInfo).toEqual({ kind: 'lock', id: 'u1' })
+      })
+
+      it('a throwing hook yields null', async () => {
+        hooks['nuxt-realtime:project'] = [() => {
+          throw new Error('boom')
+        }]
+        await handlers['presence:join']!({ room: 'r', info: spoof }, vi.fn())
+        expect(toEmit).toHaveBeenCalledWith('presence:changed', { room: 'r', connectionId: 'socket-a', info: null })
+      })
+
+      it('the size limit still applies to the client input', async () => {
+        const cb = vi.fn()
+        await handlers['presence:join']!({ room: 'r', info: 'x'.repeat(300_000) }, cb)
+        expect(cb.mock.calls[0]![0].success).toBe(false)
+      })
+
+      it('spoofed identity fields in any payload never change user, owner or member id', async () => {
+        const cbs = [vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn()]
+        await handlers['storage:set']!({ key: 'k', value: spoof, ...spoof }, cbs[0])
+        await handlers['event:publish']!({ channel: 'c', data: spoof, ...spoof }, cbs[1])
+        await handlers['lock:claim']!({ key: 'l', ownerInfo: spoof, ...spoof }, cbs[2])
+        await handlers['lock:release']!({ key: 'l', meta: spoof, ...spoof }, cbs[3])
+        await handlers['presence:join']!({ room: 'r', info: spoof, ...spoof }, cbs[4])
+
+        expect(socket.data).toEqual({ user: { id: 'u1' } })
+        expect(await internal.getKeys('_presence:')).toEqual(['_presence:r:socket-a'])
+        for (const [event, payload] of toEmit.mock.calls) {
+          if (event === 'lock:changed') {
+            expect(payload.owner === 'socket-a' || payload.owner === null).toBe(true)
+            expect(payload.ownerInfo ?? null).toBeNull()
+          }
+          if (event === 'presence:changed') expect(JSON.stringify(payload)).not.toContain('evil')
+        }
+      })
+    })
+  })
+
   describe('limits', () => {
     const big = 'x'.repeat(300_000)
 

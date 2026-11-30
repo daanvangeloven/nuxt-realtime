@@ -91,6 +91,23 @@ declare module 'nitropack' {
     'nuxt-realtime:identify': (ctx: { connectionId: string, socket: Socket, user: unknown, reject: (reason?: string) => void, info: Record<string, unknown> }) => void | Promise<void>
 
     /**
+     * Decides what presence `info` / lock `ownerInfo` is stored and broadcast. The client's
+     * value only arrives as `ctx.clientInfo` (untrusted); set `ctx.info` to what other clients
+     * may see. `ctx.info` starts as `null` with `auth: 'required'`, else as `clientInfo`.
+     * Snapshots and live broadcasts both carry the projected value. A throwing hook yields
+     * `null`. `lock:release` `meta` is not projected and stays client data.
+     *
+     * @example
+     * ```ts
+     * nitroApp.hooks.hook('nuxt-realtime:project', (ctx) => {
+     *   const u = ctx.user as { name: string }
+     *   ctx.info = { name: u.name }
+     * })
+     * ```
+     */
+    'nuxt-realtime:project': (ctx: { kind: 'presence' | 'lock', room?: string, key?: string, user: unknown, connectionId: string, socket: Socket, clientInfo: unknown, info: unknown }) => void | Promise<void>
+
+    /**
      * Called before honoring a `lock:forceRelease` request. Set `ctx.allow = true`
      * to permit it; force-release is always denied unless a hook allows it (and no hook
      * denies). Gate composition: see `nuxt-realtime:canJoinRoom`.
