@@ -19,9 +19,7 @@ interface TransportLogger {
 }
 
 export interface TransportOptions {
-  /** Same contract as Engine.IO's `allowRequest`; the default is the origin check. */
   checkOrigin: (req: IncomingMessage, fn: (err: string | null | undefined, ok: boolean) => void) => void
-  /** Runs the `nuxt-realtime:authenticate` hook(s) with the given context. */
   runAuthHook: (ctx: AuthenticateContext) => Promise<void>
   authRequired: boolean
   logger: TransportLogger
@@ -43,18 +41,14 @@ interface WebSocketPeer {
   websocket: WebSocket
 }
 
-type Verdict = { ok: true, user: unknown } | { ok: false, status: 401 | 403, reason: string }
+type AuthVerdict = { ok: true, user: unknown } | { ok: false, status: 401 | 403, reason: string }
 
-/**
- * Everything that decides whether a connection may open, for both transports, before Engine.IO
- * issues a session (polling: `allowRequest`) or before crossws answers 101 (WebSocket: `upgrade`).
- */
+// Decides whether a connection may open, before polling gets a session or WebSocket a 101.
 export function createTransport({ checkOrigin, runAuthHook, authRequired, logger }: TransportOptions) {
-  // The verified user, keyed by the handshake request. Socket.IO exposes that same request as
-  // `socket.request`, so the connection handler can read it back without trusting the client.
+  // Keyed by the handshake request, which Socket.IO exposes again as `socket.request`.
   const users = new WeakMap<IncomingMessage, unknown>()
 
-  async function verify(req: IncomingMessage, transport: TransportName): Promise<Verdict> {
+  async function verify(req: IncomingMessage, transport: TransportName): Promise<AuthVerdict> {
     const origin = await new Promise<{ ok: boolean, message?: string | null }>((resolve) => {
       checkOrigin(req, (message, ok) => resolve({ ok: !message && ok, message }))
     })
@@ -63,8 +57,7 @@ export function createTransport({ checkOrigin, runAuthHook, authRequired, logger
     let rejected = false
     let reason: string | undefined
     const ctx: AuthenticateContext = {
-      // Neither transport hands us a writable response here, so helpers that write one (setCookie,
-      // sendRedirect...) go nowhere; reading (getCookie, useSession) works.
+      // No writable response here: reading helpers work, writing ones go nowhere.
       event: createEvent(req, new ServerResponse(req)),
       req,
       transport,
@@ -87,7 +80,7 @@ export function createTransport({ checkOrigin, runAuthHook, authRequired, logger
     return { ok: true, user: ctx.user }
   }
 
-  /** For `new Engine({ allowRequest })`. Engine.IO calls it on the polling handshake request only. */
+  // Engine.IO only calls allowRequest on the polling handshake.
   const allowRequest = (req: IncomingMessage, fn: (err: string | null | undefined, ok: boolean) => void) => {
     verify(req, 'polling').then((verdict) => {
       if (!verdict.ok) {
@@ -111,12 +104,10 @@ export function createTransport({ checkOrigin, runAuthHook, authRequired, logger
         nodeEvent._handled = true
       },
       websocket: {
-        // Runs before crossws sends 101, so a non-ok Response here means the client never
-        // gets a WebSocket. (`open` is too late: the upgrade has already completed.)
-        // A polling-to-WebSocket upgrade passes through here too and is re-verified.
+        // Before the 101 (`open` is too late). Polling-to-WebSocket upgrades are re-verified too.
         async upgrade(request: unknown) {
           const req = (request as UpgradeRequest)._req
-          const verdict = await verify(req, 'websocket').catch(() => ({ ok: false, status: 401, reason: 'Unauthorized' }) as Verdict)
+          const verdict = await verify(req, 'websocket').catch(() => ({ ok: false, status: 401, reason: 'Unauthorized' }) as AuthVerdict)
           if (!verdict.ok) {
             logger.warn(`Rejected WebSocket upgrade: ${verdict.reason}`)
             return new Response(null, { status: verdict.status })

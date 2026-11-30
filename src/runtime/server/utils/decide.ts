@@ -3,17 +3,12 @@ export interface Verdict {
   reason?: string
 }
 
-// The slice of hookable's API used here; `callHookWith` hands over the registered functions.
 export interface DecideHooks {
   callHookWith: (caller: (fns: Array<(...args: never[]) => unknown>, args: unknown[]) => unknown, name: never, ...args: unknown[]) => unknown
 }
 
-/**
- * Composes every hook registered under a gate name into one verdict. Each hook runs with its
- * OWN copy of the context and votes, so a later hook can never undo an earlier one's deny:
- * any deny wins, else any allow, else `defaultAllow`. A hook votes by calling `ctx.deny(reason)`,
- * setting `ctx.allow = false` / `true`, or by abstaining. A throwing hook is a deny.
- */
+// Each hook votes on its own ctx copy, so none can undo another's deny. Any deny wins, else
+// any allow, else `defaultAllow`. A throwing hook denies.
 export async function decide(
   hooks: DecideHooks,
   name: string,
@@ -39,7 +34,6 @@ export async function decide(
         await (fn as (c: typeof ctx) => unknown)(ctx)
       }
       catch (error) {
-        // A registered hook that throws is a bug in the host app: fail closed.
         logger.error(`${name} hook failed:`, error)
         denied = true
         reason ??= 'Hook error'

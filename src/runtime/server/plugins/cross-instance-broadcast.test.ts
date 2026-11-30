@@ -171,6 +171,37 @@ function suite(name: string, getEnv: () => Env) {
       await a.pubsub.dispose()
       await b.pubsub.dispose()
     })
+
+    it('judges liveness by heartbeat change, not by comparing clocks, and revives wrongly swept records', async () => {
+      const env = getEnv()
+      const internal = env.makeStorage()
+      const a = await startInstance(env, internal, env.makePubSub('instance-a'))
+      const b = await startInstance(env, internal, env.makePubSub('instance-b'))
+      const registry = createConnectionRegistry(internal, { staleGraceMs: 1000 })
+
+      // A's clock runs an hour behind; its heartbeat still advances every tick.
+      await internal.setItem('_instance:instance-a', Date.now() - 3_600_000)
+      await registry.register('a-conn', 's1', null, 'secret', 'instance-a')
+      const bDeps = { internal, registry, instanceId: 'instance-b', instanceTimeoutMs: 100, onRoomEmpty: vi.fn() }
+      await b.sweep.sweepConnections(bDeps)
+      await internal.setItem('_instance:instance-a', Date.now() - 3_600_000 + 1)
+      await wait(150)
+      await b.sweep.sweepConnections(bDeps)
+      expect((await registry.lookup('a-conn'))?.staleAt).toBeNull()
+
+      // A stalls past the timeout, B marks its record stale; A's next tick revives it.
+      await wait(150)
+      await b.sweep.sweepConnections(bDeps)
+      expect((await registry.lookup('a-conn'))?.staleAt).not.toBeNull()
+      const live = new Map([['a-conn', { socketId: 's1', info: null, secret: 'secret' }]])
+      await a.sweep.sweepConnections({ ...bDeps, instanceId: 'instance-a', live })
+      expect(await registry.lookup('a-conn')).toMatchObject({ socketId: 's1', staleAt: null, secret: 'secret' })
+
+      await a.stop()
+      await b.stop()
+      await a.pubsub.dispose()
+      await b.pubsub.dispose()
+    })
   })
 }
 

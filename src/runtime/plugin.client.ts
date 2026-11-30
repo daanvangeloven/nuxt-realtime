@@ -69,9 +69,7 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
   const logger = useRealtimeLogger()
   const connectionId = ref(getOrCreateConnectionId())
 
-  // The hook runs before every attempt. `auth` is only read by Socket.IO at CONNECT time, after
-  // the transport opened, so the server's pre-handshake `nuxt-realtime:authenticate` hook can
-  // only see `query` (the Engine.IO handshake query).
+  // `auth` is only sent after the transport opened; the server's authenticate hook sees `query`.
   async function runAuthHook() {
     const ctx = { auth: { connectionId: connectionId.value } as Record<string, unknown>, query: {} as Record<string, string> }
     try {
@@ -99,8 +97,7 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
     auth: async (cb) => {
       const ctx = firstRun ?? await runAuthHook()
       firstRun = undefined
-      // ponytail: reconnects read the query this hook run just stored, i.e. it is applied one
-      // attempt late. A token that expired in between is refused once, then the retry succeeds.
+      // Applied one attempt late: an expired token is refused once, then the retry succeeds.
       socket.io.opts.query = ctx.query
       const connectionSecret = typeof ctx.auth.connectionId === 'string' ? readConnectionSecret(ctx.auth.connectionId) : undefined
       cb(connectionSecret ? { ...ctx.auth, connectionSecret } : ctx.auth)

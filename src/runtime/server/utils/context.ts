@@ -8,12 +8,7 @@ import type { PubSubDriver } from './pubsub'
 export const EVENT_CHANNEL = 'nuxt-realtime:events'
 export const BROADCAST_CHANNEL = 'nuxt-realtime:broadcast'
 
-/**
- * Returns all Socket.IO room names that should receive an event published to `channel`.
- * Includes the exact channel room, all namespace-prefix wildcard rooms, and the global wildcard room.
- *
- * e.g. 'chat:room:message' → ['event:chat:room:message', 'event:chat:room:*', 'event:chat:*', 'event:*']
- */
+// 'chat:room:message' -> ['event:chat:room:message', 'event:*', 'event:chat:*', 'event:chat:room:*']
 export function wildcardRooms(channel: string): string[] {
   const rooms: string[] = [`event:${channel}`, 'event:*']
   const parts = channel.split(':')
@@ -32,16 +27,12 @@ export interface RealtimeContext {
   limits: RealtimeLimits
   authRequired: boolean
   pubsub: PubSubDriver | null
-  /** Client-facing mount. */
   storage: Storage
-  /** Module state mount, never addressable from a socket event. */
   internal: Storage
   logger: { error: (...args: unknown[]) => void }
-  /** This server's id in cross-instance messages and liveness records. */
   instanceId: string
 }
 
-/** Per-socket state the built-in handlers and `guard()` must share (same limiter, same identity). */
 interface SocketState {
   withinRate: () => boolean
   ready: Promise<void>
@@ -70,10 +61,7 @@ export function registerSocket(socket: Socket, state: Omit<SocketState, 'withinR
   return full
 }
 
-/**
- * Runs the vote-based gate `name` for `socket` (see decide.ts). Hooks see the verified
- * `user` and the `socket`. Default: allow, or deny when auth is required.
- */
+/** Default: allow, or deny when auth is required. */
 export function runGate(socket: Socket, name: string, ctx: object, defaultAllow?: boolean): Promise<Verdict> {
   const c = requireContext()
   return decide(c.hooks, name, { ...ctx, user: socket.data.user as unknown, socket }, defaultAllow ?? !c.authRequired, c.logger)
@@ -81,26 +69,24 @@ export function runGate(socket: Socket, name: string, ctx: object, defaultAllow?
 
 export type GateKind = 'write' | 'publish' | 'subscribe' | 'join'
 
-// The hook and ctx shape for each kind, shared by the built-in handlers and guard().
-const GATES: Record<GateKind, (name: string, data: unknown) => [string, object]> = {
+// `state` and `lock` are built-in only, so guard() doesn't offer them.
+const GATES: Record<GateKind | 'state' | 'lock', (name: string, data: unknown) => [string, object]> = {
   write: (name, data) => ['nuxt-realtime:canWrite', { key: name, value: data }],
   publish: (name, data) => ['nuxt-realtime:canPublish', { channel: name, data }],
   subscribe: name => ['nuxt-realtime:canSubscribe', { kind: 'event', name }],
   join: name => ['nuxt-realtime:canJoinRoom', { roomId: name }],
+  state: name => ['nuxt-realtime:canSubscribe', { kind: 'state', name }],
+  lock: name => ['nuxt-realtime:canSubscribe', { kind: 'lock', name }],
 }
 
-export function gateFor(socket: Socket, kind: GateKind, name: string, data?: unknown): Promise<Verdict> {
+export function gateFor(socket: Socket, kind: keyof typeof GATES, name: string, data?: unknown): Promise<Verdict> {
   const [hook, ctx] = GATES[kind](name, data)
   return runGate(socket, hook, { ...ctx, connectionId: sockets.get(socket)?.identity() })
 }
 
 /**
- * Applies to a custom socket event exactly what the built-in handler of the same `kind` applies:
- * the socket's rate limit, key validity (`write` keys are normalized and may not be reserved),
- * the value size limit, identification, then the matching gate hook (`canWrite`, `canPublish`,
- * `canSubscribe` with `kind: 'event'`, `canJoinRoom`) with the same context. It only decides;
- * the caller does the work. `name` is the state key, event channel or room id; `data` the
- * value (write) or payload (publish).
+ * Runs the same checks as the built-in handler of `kind` (rate limit, key, size, identification,
+ * gate hook) for a custom socket event. It only decides; the caller does the work.
  */
 export async function guard(
   socket: Socket,
@@ -130,7 +116,7 @@ function fireAfter(name: 'nuxt-realtime:afterWrite' | 'nuxt-realtime:afterPublis
   Promise.resolve().then(() => c.hooks.callHook(name, ctx)).catch(error => c.logger.error(`${name} hook failed:`, error))
 }
 
-/** Stores `key` (already validated and normalized) and notifies its subscribers. */
+/** `key` must already be validated and normalized. */
 export async function writeState(key: string, value: StorageValue, socket?: Socket): Promise<void> {
   const c = requireContext()
   await c.storage.setItem(key, value)
@@ -141,23 +127,16 @@ export async function writeState(key: string, value: StorageValue, socket?: Sock
   fireAfter('nuxt-realtime:afterWrite', { key, value }, socket)
 }
 
-/** Delivers an event to local subscribers (all matching wildcard rooms) and to other instances. */
 export async function publishEvent(channel: string, data: unknown, socket?: Socket, includeSelf?: boolean): Promise<void> {
   const c = requireContext()
-  // An array passed to .to() deduplicates recipients, so a client in several matching rooms
-  // receives the event once.
+  // An array deduplicates recipients across matching rooms.
   const rooms = wildcardRooms(channel)
   ;(socket && !includeSelf ? socket.to(rooms) : c.io.to(rooms)).emit('event:received', { channel, data })
   if (c.pubsub) await c.pubsub.publish(EVENT_CHANNEL, { channel, data, origin: c.pubsub.instanceId })
   fireAfter('nuxt-realtime:afterPublish', { channel, data }, socket)
 }
 
-/**
- * Emits to Socket.IO rooms on this instance and on every other one. Room membership is per
- * instance (no adapter), so lock and presence changes would otherwise reach only the clients
- * connected to the instance that made them. `exceptSocket` keeps `socket.to()` semantics
- * locally (the sender is skipped); other instances deliver to everyone in the rooms.
- */
+// Room membership is per instance (no adapter), so other instances get it over pub/sub.
 export async function emitToRooms(rooms: string[], event: string, payload: unknown, exceptSocket?: Socket): Promise<void> {
   const c = requireContext()
   ;(exceptSocket ? exceptSocket.to(rooms) : c.io.to(rooms)).emit(event, payload)
@@ -170,7 +149,11 @@ export async function emitToRooms(rooms: string[], event: string, payload: unkno
   }
 }
 
-/** Re-emits broadcasts from other instances to local sockets. Returns the unsubscribe function. */
+export function emitLockChanged(key: string, room: string | null | undefined, payload: object, exceptSocket?: Socket): Promise<void> {
+  const rooms = room ? [`lock:${key}`, `lockroom:${room}`] : [`lock:${key}`]
+  return emitToRooms(rooms, 'lock:changed', { key, ...payload, room: room ?? undefined }, exceptSocket)
+}
+
 export function relayBroadcasts(): () => void {
   const c = requireContext()
   return c.pubsub!.subscribe(BROADCAST_CHANNEL, (message) => {
@@ -192,12 +175,7 @@ function checkKey(key: unknown, reserved: boolean): string {
   return reserved ? normalizeStorageKey(key as string) : key as string
 }
 
-/**
- * Server-side access to realtime state and events, for trusted code (Nitro routes, plugins,
- * other modules). No gate hooks run, but keys are validated like client keys: `_`-prefixed
- * (reserved) and malformed keys throw. Works with or without Redis; with it, writes and
- * publishes also reach other instances. After hooks fire with `source: 'server'`.
- */
+/** Server-side state and events for trusted code. No gate hooks; invalid or reserved keys throw. */
 export function useRealtimeServer() {
   requireContext()
   return {

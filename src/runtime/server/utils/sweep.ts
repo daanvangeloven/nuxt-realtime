@@ -1,5 +1,5 @@
 import type { Storage } from 'unstorage'
-import { emitToRooms } from './context'
+import { emitLockChanged, emitToRooms } from './context'
 import type { ConnectionRegistry } from './connection-registry'
 import { getLockRoom, getLocksOwnedBy, releaseLock } from './lock'
 import { getRoomsForConnection as getPresenceRoomsForConnection, leavePresence } from './presence'
@@ -7,7 +7,6 @@ import { getRoomsForConnection, leaveRoom } from './room-registry'
 
 const INSTANCE_PREFIX = '_instance:'
 
-/** Written by every instance on each sweep tick; its age tells the others whether it is alive. */
 export async function writeInstanceHeartbeat(internal: Storage, instanceId: string): Promise<void> {
   await internal.setItem(INSTANCE_PREFIX + instanceId, Date.now())
 }
@@ -16,9 +15,27 @@ export async function removeInstanceHeartbeat(internal: Storage, instanceId: str
   await internal.removeItem(INSTANCE_PREFIX + instanceId)
 }
 
-async function isInstanceDead(internal: Storage, instanceId: string, timeoutMs: number): Promise<boolean> {
-  const seen = await internal.getItem<number>(INSTANCE_PREFIX + instanceId)
-  return typeof seen !== 'number' || Date.now() - seen > timeoutMs
+// Last heartbeat value each observer saw per peer, timed on the observer's own clock.
+const observed = new Map<string, { value: unknown, at: number }>()
+
+// Dead = heartbeat unchanged for `timeoutMs` locally. Comparing its timestamp to our clock
+// would sweep a live peer whose clock is skewed.
+async function isInstanceDead(internal: Storage, observer: string, instanceId: string, timeoutMs: number): Promise<boolean> {
+  const value = await internal.getItem(INSTANCE_PREFIX + instanceId)
+  const key = `${observer}>${instanceId}`
+  const prev = observed.get(key)
+  const now = Date.now()
+  if (!prev || prev.value !== value) {
+    observed.set(key, { value, at: now })
+    return false
+  }
+  return now - prev.at > timeoutMs
+}
+
+export interface LiveConnection {
+  socketId: string
+  info: unknown
+  secret?: string
 }
 
 export interface SweepDeps {
@@ -27,26 +44,32 @@ export interface SweepDeps {
   instanceId: string
   instanceTimeoutMs: number
   onRoomEmpty: (roomId: string) => unknown
+  live?: Map<string, LiveConnection>
 }
 
 /**
- * One pass of the connection sweep. First heartbeats this instance, then marks active records of
- * dead instances (no recent heartbeat) stale, then releases locks, presence and room membership
- * of every record whose grace period lapsed. Records without an `instanceId` (written before
- * multi-instance support) and this instance's own records are never treated as dead.
+ * Heartbeats, revives this instance's own live records, marks dead instances' records stale,
+ * then releases everything held by records whose grace period lapsed.
  */
 export async function sweepConnections(deps: SweepDeps): Promise<void> {
-  const { internal, registry, instanceId, instanceTimeoutMs, onRoomEmpty } = deps
+  const { internal, registry, instanceId, instanceTimeoutMs, onRoomEmpty, live } = deps
   await writeInstanceHeartbeat(internal, instanceId)
+
+  // A peer may have wrongly judged us dead (storage stall). The tick is shorter than the grace
+  // period, so the record is revived before anyone removes it.
+  for (const [connectionId, conn] of live ?? []) {
+    const record = await registry.lookup(connectionId)
+    if (record && (record.socketId !== conn.socketId || record.staleAt === null)) continue
+    await registry.register(connectionId, conn.socketId, record?.info ?? conn.info, record?.secret ?? conn.secret, instanceId)
+  }
 
   for (const connectionId of await registry.listIds()) {
     let record = await registry.lookup(connectionId)
     if (!record) continue
 
     if (record.staleAt === null && record.instanceId && record.instanceId !== instanceId
-      && await isInstanceDead(internal, record.instanceId, instanceTimeoutMs)) {
-      // markStale is a no-op if a reclaim changed the socketId meanwhile, so a client that
-      // just reconnected elsewhere is never marked.
+      && await isInstanceDead(internal, instanceId, record.instanceId, instanceTimeoutMs)) {
+      // No-op if a reclaim changed the socketId meanwhile.
       await registry.markStale(connectionId, record.socketId)
       continue
     }
@@ -55,11 +78,7 @@ export async function sweepConnections(deps: SweepDeps): Promise<void> {
     const keys = await getLocksOwnedBy(internal, connectionId)
     await Promise.all(keys.map(async (key) => {
       const room = await getLockRoom(internal, key)
-      if (await releaseLock(internal, key, connectionId)) {
-        const rooms = [`lock:${key}`]
-        if (room) rooms.push(`lockroom:${room}`)
-        await emitToRooms(rooms, 'lock:changed', { key, owner: null, room: room ?? undefined })
-      }
+      if (await releaseLock(internal, key, connectionId)) await emitLockChanged(key, room, { owner: null })
     }))
 
     const presenceRoomsHeld = await getPresenceRoomsForConnection(internal, connectionId)
@@ -75,11 +94,7 @@ export async function sweepConnections(deps: SweepDeps): Promise<void> {
       if (left && nowEmpty) await onRoomEmpty(roomId)
     }))
 
-    // Re-check right before removing: releasing the locks/presence/rooms above (a full
-    // key scan plus N releases) takes long enough that a reconnect could have reclaimed this
-    // connectionId in the meantime. Removing unconditionally would wipe out that fresh
-    // reclaim, and since markStale() is a no-op on a missing record, a later disconnect
-    // would never re-enter the grace period, so those locks would then never be released.
+    // A reconnect may have reclaimed the id while the releases above ran.
     record = await registry.lookup(connectionId)
     if (record && registry.isGraceExpired(record)) {
       await registry.remove(connectionId)

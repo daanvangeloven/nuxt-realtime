@@ -2,10 +2,9 @@ import { defineNuxtModule, addPlugin, createResolver, addServerPlugin, addServer
 import type { StorageMounts } from 'nitropack'
 import type { ServerOptions } from 'engine.io'
 import type { Server, Socket } from 'socket.io'
-import type { H3Event } from 'h3'
-import type { IncomingMessage } from 'node:http'
 import type { ReactiveRedisDriverOptions } from './drivers/redis'
 import type { RealtimeLimits } from './runtime/server/utils/guards'
+import type { AuthenticateContext } from './runtime/server/utils/transport'
 
 /** Shared by every gate hook: `user` is the verified `socket.data.user`. */
 interface GateContext {
@@ -39,13 +38,7 @@ declare module 'nitropack' {
      * })
      * ```
      */
-    'nuxt-realtime:authenticate': (ctx: {
-      event: H3Event
-      req: IncomingMessage
-      transport: 'polling' | 'websocket'
-      user: unknown
-      reject: (reason?: string) => void
-    }) => void | Promise<void>
+    'nuxt-realtime:authenticate': (ctx: AuthenticateContext) => void | Promise<void>
     /**
      * Called with the Socket.IO `Server` instance before it is bound to the
      * transport engine and before any `connection` handlers are registered.
@@ -99,13 +92,13 @@ declare module 'nitropack' {
      *
      * @example
      * ```ts
-     * nitroApp.hooks.hook('nuxt-realtime:project', (ctx) => {
+     * nitroApp.hooks.hook('nuxt-realtime:publicInfo', (ctx) => {
      *   const u = ctx.user as { name: string }
      *   ctx.info = { name: u.name }
      * })
      * ```
      */
-    'nuxt-realtime:project': (ctx: { kind: 'presence' | 'lock', room?: string, key?: string, user: unknown, connectionId: string, socket: Socket, clientInfo: unknown, info: unknown }) => void | Promise<void>
+    'nuxt-realtime:publicInfo': (ctx: { kind: 'presence' | 'lock', room?: string, key?: string, user: unknown, connectionId: string, socket: Socket, clientInfo: unknown, info: unknown }) => void | Promise<void>
 
     /**
      * Called before honoring a `lock:forceRelease` request. Set `ctx.allow = true`
@@ -150,8 +143,8 @@ declare module 'nitropack' {
 
     /**
      * Called before a connection subscribes to an event channel (`event:subscribe`, including
-     * the `event:*` wildcards), a lock (`lock:subscribe`, or a plain `lock:claim` without a
-     * `room`) or a state key (`storage:get`, `storage:subscribe`, `kind: 'state'`). Gate
+     * the `event:*` wildcards), a lock (`lock:subscribe`, `lock:claim`; with a `room`,
+     * `canJoinRoom` must allow too) or a state key (`storage:get`, `storage:subscribe`, `kind: 'state'`). Gate
      * composition: see `nuxt-realtime:canJoinRoom`. Without a hook (and without
      * `auth: 'required'`) any client can read every event, lock owner and state key.
      *
@@ -513,7 +506,7 @@ export default defineNuxtModule<ModuleOptions>({
     }
 
     nuxt.options.runtimeConfig.nuxtRealtime = {
-      ...{ auth: options.auth },
+      auth: options.auth,
       limits: options.limits,
       redis: options.redis,
       socketio: {
@@ -527,7 +520,7 @@ export default defineNuxtModule<ModuleOptions>({
         defaultTtl: options.lock?.defaultTtl,
         staleGraceMs: options.lock?.staleGraceMs ?? 10_000,
       },
-      ...{ instanceTimeoutMs: options.instanceTimeoutMs ?? 30_000 },
+      instanceTimeoutMs: options.instanceTimeoutMs ?? 30_000,
     }
 
     // Add server plugin for socket.io initialization

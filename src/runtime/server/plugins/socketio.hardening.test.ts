@@ -390,6 +390,20 @@ describe('socketio plugin hardening', () => {
       expect(await internal.getKeys()).toEqual([])
     })
 
+    it('a lock:claim with an allowed room still runs canSubscribe kind lock', async () => {
+      hooks['nuxt-realtime:canSubscribe'] = [(ctx: { kind: string, deny: () => void }) => ctx.kind === 'lock' && ctx.deny()]
+      const cb = vi.fn()
+      await handlers['lock:claim']!({ key: 'doc', room: 'lobby' }, cb)
+      expect(cb).toHaveBeenCalledWith(expect.objectContaining({ success: false, owned: false }))
+      expect(await internal.getItem('_lock:doc')).toBeNull()
+    })
+
+    it('a malformed payload still gets a failure ack', async () => {
+      const cb = vi.fn()
+      await handlers['lock:claim']!(null, cb)
+      expect(cb).toHaveBeenCalledWith({ success: false, owned: false, error: 'Malformed request' })
+    })
+
     it('rate-limit drops answer each event in its own failure shape', async () => {
       limits = { maxEventsPerSecond: 1 }
       await boot()
@@ -460,7 +474,7 @@ describe('socketio plugin hardening', () => {
     })
 
     it('auth off: a hook can rewrite info, and snapshots match the broadcast', async () => {
-      hooks['nuxt-realtime:project'] = [(ctx: { clientInfo: { n: number }, info: unknown }) => {
+      hooks['nuxt-realtime:publicInfo'] = [(ctx: { clientInfo: { n: number }, info: unknown }) => {
         ctx.info = { n: ctx.clientInfo.n, extra: true }
       }]
       await handlers['presence:join']!({ room: 'r', info: { n: 1, junk: 'x' } }, vi.fn())
@@ -493,7 +507,7 @@ describe('socketio plugin hardening', () => {
 
       it('only hook fields reach storage, with untrusted input as clientInfo', async () => {
         const seen: unknown[] = []
-        hooks['nuxt-realtime:project'] = [(ctx: { kind: string, clientInfo: unknown, user: { id: string }, info: unknown }) => {
+        hooks['nuxt-realtime:publicInfo'] = [(ctx: { kind: string, clientInfo: unknown, user: { id: string }, info: unknown }) => {
           seen.push(ctx.clientInfo)
           ctx.info = { kind: ctx.kind, id: ctx.user.id }
         }]
@@ -506,7 +520,7 @@ describe('socketio plugin hardening', () => {
       })
 
       it('a throwing hook yields null', async () => {
-        hooks['nuxt-realtime:project'] = [() => {
+        hooks['nuxt-realtime:publicInfo'] = [() => {
           throw new Error('boom')
         }]
         await handlers['presence:join']!({ room: 'r', info: spoof }, vi.fn())

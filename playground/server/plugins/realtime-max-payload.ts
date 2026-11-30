@@ -1,5 +1,4 @@
-// Example of extending the module: a custom socket event gated like the built-in
-// `event:publish` (rate limit, size limit, canPublish hooks) plus an afterPublish hook.
+// A custom socket event gated like the built-in `event:publish`.
 import type { Server } from 'socket.io'
 
 export default defineNitroPlugin((nitroApp) => {
