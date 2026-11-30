@@ -85,11 +85,6 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
   }
 
   let authCtx: ReturnType<typeof runAuthHook>
-  // Engine.IO reads `opts.query` when the transport opens, so it has to be set before then.
-  const refreshAuth = () => authCtx = runAuthHook().then((ctx) => {
-    socket.io.opts.query = ctx.query
-    return ctx
-  })
 
   // Defaults to window.location.host if no socket url is provided
   const socket: RealtimeSocket = io(socketUrl, {
@@ -103,14 +98,21 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
     },
   })
 
-  // Refresh as soon as a reconnect gets scheduled, so the next attempt carries a fresh token.
-  // ponytail: a hook slower than the reconnect delay (>= 500 ms by default) still lands one attempt late; a manual reconnect loop would fix that.
-  socket.io.on('close', refreshAuth)
-  socket.io.on('error', refreshAuth)
+  // Every attempt, first or reconnect, runs the auth hook before Engine.IO opens and reads
+  // `opts.query`. The Manager keeps its own backoff and reconnect events.
+  const open = socket.io.open.bind(socket.io)
+  socket.io.open = socket.io.connect = (fn?: (err?: Error) => void) => {
+    authCtx = runAuthHook()
+    authCtx.then((ctx) => {
+      socket.io.opts.query = ctx.query
+      open(fn)
+    })
+    return socket.io
+  }
 
   // After every plugin ran, so hooks registered by app plugins see the first connect too.
   nuxtApp.hook('app:created', () => {
-    refreshAuth().then(() => socket.connect())
+    socket.connect()
   })
 
   socket.on('connection:identity', ({ connectionId: id, secret }) => {
