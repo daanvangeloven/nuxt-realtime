@@ -19,6 +19,22 @@ Drop-in realtime state sync for Nuxt. Implement `useRealtimeState()` and it work
 - 🏗️ &nbsp;Redis adapter for cross-server state sync in multi-instance deployments
 - 🪶 &nbsp;Zero boilerplate
 
+## Set up with AI
+
+Paste this into Claude Code, Codex or Cursor:
+
+```md
+Read and follow the instructions in https://raw.githubusercontent.com/daanvangeloven/nuxt-realtime/master/prompts/setup.md
+```
+
+Or give your agent the skill:
+
+```bash
+npx skills add daanvangeloven/nuxt-realtime
+```
+
+Docs for LLMs: [llms.txt](https://nuxtrealtime.com/llms.txt) and [llms-full.txt](https://nuxtrealtime.com/llms-full.txt).
+
 ## Quick Setup
 
 [Full documentation](https://nuxtrealtime.com)

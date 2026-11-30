@@ -11,6 +11,8 @@ export default defineNuxtConfig({
     '@barzhsieh/nuxt-content-mermaid',
     'nuxt-og-image',
     '@nuxt/fonts',
+    'nuxt-llms',
+    '@nuxtjs/sitemap',
   ],
 
   devtools: {
@@ -18,6 +20,11 @@ export default defineNuxtConfig({
   },
 
   css: ['~/assets/css/main.css'],
+
+  site: {
+    url: 'https://nuxtrealtime.com',
+    name: 'Nuxt Realtime',
+  },
 
   content: {
     build: {
@@ -39,11 +46,16 @@ export default defineNuxtConfig({
     prerender: {
       routes: [
         '/',
+        '/llms.txt',
+        '/llms-full.txt',
+        '/sitemap.xml',
       ],
       crawlLinks: true,
       autoSubfolderIndex: false,
     },
     externals: {
+      // Rolldown emits a broken relative import for unhead/dist/minify.mjs when unhead is external, so every SSR request 500s
+      inline: ['unhead'],
       traceOptions: {
         ignore: path => !existsSync(resolve('/', path)),
       },
@@ -68,5 +80,15 @@ export default defineNuxtConfig({
 
   icon: {
     provider: 'iconify',
+  },
+
+  llms: {
+    domain: 'https://nuxtrealtime.com',
+    title: 'Nuxt Realtime',
+    description: 'WebSockets for Nuxt: realtime shared state, events, presence and locks over Socket.IO, with auth and Redis scaling built in. Install with `npx nuxi module add nuxt-realtime`.',
+    full: {
+      title: 'Nuxt Realtime full documentation',
+      description: 'Complete Nuxt Realtime documentation in one file.',
+    },
   },
 })
