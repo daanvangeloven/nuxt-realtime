@@ -905,133 +905,6 @@ describe('lock handlers', () => {
   })
 })
 
-describe('storage handlers reject reserved _lease: keys', () => {
-  let storageMock: {
-    watch: ReturnType<typeof vi.fn>
-    setItem: ReturnType<typeof vi.fn>
-    getItem: ReturnType<typeof vi.fn>
-    getKeys: ReturnType<typeof vi.fn>
-    removeItem: ReturnType<typeof vi.fn>
-  }
-  let connectionHandler: ((socket: unknown) => void) | undefined
-  let handlers: Record<string, (...args: unknown[]) => unknown>
-  let fakeSocket: { join: ReturnType<typeof vi.fn>, leave: ReturnType<typeof vi.fn>, to: ReturnType<typeof vi.fn>, on: ReturnType<typeof vi.fn>, rooms: Set<string>, id: string }
-
-  beforeEach(async () => {
-    vi.resetModules()
-
-    storageMock = {
-      watch: vi.fn().mockResolvedValue(vi.fn()),
-      setItem: vi.fn(),
-      getItem: vi.fn(),
-      getKeys: vi.fn().mockResolvedValue([]),
-      removeItem: vi.fn(),
-    }
-
-    vi.doMock('engine.io', () => ({ Server: vi.fn() }))
-
-    vi.doMock('socket.io', () => {
-      const IoServer = vi.fn()
-      IoServer.prototype.bind = vi.fn()
-      IoServer.prototype.on = vi.fn((event: string, cb: (socket: unknown) => void) => {
-        if (event === 'connection') connectionHandler = cb
-      })
-      IoServer.prototype.sockets = { adapter: { rooms: { has: vi.fn().mockReturnValue(false) } } }
-      return { Server: IoServer }
-    })
-
-    vi.doMock('h3', () => ({
-      defineEventHandler: vi.fn().mockReturnValue({}),
-      getQuery: vi.fn(() => ({})),
-      createError: vi.fn((opts: { statusMessage: string }) => new Error(opts.statusMessage)),
-    }))
-
-    vi.doMock('../utils/logger', () => ({
-      createRealtimeLogger: vi.fn().mockReturnValue({
-        debug: vi.fn(),
-        error: vi.fn(),
-        warn: vi.fn(),
-      }),
-    }))
-
-    vi.doMock('nitropack/runtime', () => ({
-      defineNitroPlugin: (factory: (app: unknown) => unknown) => factory,
-      useRuntimeConfig: () => ({
-        public: {
-          nuxtRealtime: {
-            cleanup: false,
-            logging: { level: null, format: 'text' },
-            devtoolsEnabled: false,
-          },
-        },
-        nuxtRealtime: {},
-      }),
-      useStorage: () => storageMock,
-    }))
-
-    const { default: pluginFactory } = await import('./socketio')
-    const nitroApp = {
-      hooks: { hook: vi.fn(), callHook: vi.fn().mockResolvedValue(undefined) },
-      router: { use: vi.fn() },
-    }
-    await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
-
-    handlers = {}
-    fakeSocket = {
-      id: 'socket-abc',
-      rooms: new Set(['socket-abc']),
-      join: vi.fn(),
-      leave: vi.fn(),
-      to: vi.fn().mockReturnValue({ emit: vi.fn() }),
-      on: vi.fn((event: string, handler: (...args: unknown[]) => unknown) => {
-        handlers[event] = handler
-      }),
-    }
-    connectionHandler!(fakeSocket)
-  })
-
-  afterEach(() => {
-    vi.resetModules()
-  })
-
-  it('storage:get ignores a _lease:-prefixed key and returns null', async () => {
-    const callback = vi.fn()
-    await handlers['storage:get']!('_lease:some-other-key', callback)
-
-    expect(storageMock.getItem).not.toHaveBeenCalled()
-    expect(callback).toHaveBeenCalledWith(null)
-  })
-
-  it('storage:set rejects a _lease:-prefixed key via the ack callback', async () => {
-    const callback = vi.fn()
-    await handlers['storage:set']!({ key: '_lease:some-other-key', value: { lastSeen: 0 } }, callback)
-
-    expect(storageMock.setItem).not.toHaveBeenCalled()
-    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ success: false }))
-  })
-
-  it('storage:subscribe ignores a _lease:-prefixed key', async () => {
-    await handlers['storage:subscribe']!('_lease:some-other-key')
-
-    expect(fakeSocket.join).not.toHaveBeenCalled()
-    expect(storageMock.setItem).not.toHaveBeenCalled()
-  })
-
-  it('storage:unsubscribe ignores a _lease:-prefixed key', () => {
-    handlers['storage:unsubscribe']!('_lease:some-other-key')
-
-    expect(fakeSocket.leave).not.toHaveBeenCalled()
-  })
-
-  it('still allows ordinary keys through', async () => {
-    const callback = vi.fn()
-    await handlers['storage:set']!({ key: 'room:session-abc', value: { users: [] } }, callback)
-
-    expect(storageMock.setItem).toHaveBeenCalledWith('room:session-abc', { users: [] })
-    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ success: true }))
-  })
-})
-
 describe('devtools instrumentation', () => {
   function mockCommonDependencies(devtoolsEnabled: boolean) {
     vi.doMock('engine.io', () => ({ Server: vi.fn() }))
@@ -1158,6 +1031,7 @@ describe('devtools instrumentation', () => {
       rooms: new Set(['socket-abc']),
       join: vi.fn(),
       leave: vi.fn(),
+      emit: vi.fn(),
       to: vi.fn().mockReturnValue({ emit: vi.fn() }),
       on: vi.fn((event: string, handler: (...args: unknown[]) => unknown) => {
         (handlers[event] ??= []).push(handler)
@@ -1196,18 +1070,19 @@ describe('lock features: connectionId, rooms, ttl, meta, forceRelease', () => {
     return Promise.all((hookHandlers[name] ?? []).map(h => h(...args)))
   }
 
-  function makeFakeSocket(id: string, connectionId?: string) {
+  function makeFakeSocket(id: string, connectionId?: string, connectionSecret?: string) {
     const handlers: Record<string, Array<(...args: unknown[]) => unknown>> = {}
     const rooms = new Set([id])
     const toEmits: Array<{ rooms: string[], event: string, data: unknown }> = []
     return {
       id,
-      handshake: { auth: connectionId ? { connectionId } : {} },
+      handshake: { auth: connectionId ? { connectionId, connectionSecret } : {} },
       rooms,
       handlers,
       toEmits,
       join: vi.fn((room: string) => rooms.add(room)),
       leave: vi.fn((room: string) => rooms.delete(room)),
+      emit: vi.fn(),
       to: vi.fn((r: string | string[]) => ({
         emit: vi.fn((event: string, data: unknown) => {
           toEmits.push({ rooms: Array.isArray(r) ? r : [r], event, data })
@@ -1219,10 +1094,13 @@ describe('lock features: connectionId, rooms, ttl, meta, forceRelease', () => {
     }
   }
 
-  async function connect(id: string, connectionId?: string) {
-    const socket = makeFakeSocket(id, connectionId)
+  async function connect(id: string, connectionId?: string, connectionSecret?: string) {
+    const socket = makeFakeSocket(id, connectionId, connectionSecret)
     await connectionHandler!(socket)
-    return { socket }
+    // Identity resolution is async and not awaited by the connection handler.
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const identity = socket.emit.mock.calls.find(([event]) => event === 'connection:identity')
+    return { socket, secret: (identity?.[1] as { secret: string } | undefined)?.secret }
   }
 
   beforeEach(async () => {
@@ -1309,12 +1187,26 @@ describe('lock features: connectionId, rooms, ttl, meta, forceRelease', () => {
     // Simulate a disconnect (starts the grace period) followed by a fast reconnect with the
     // same connectionId but a new socket.id, before the grace period lapses.
     await Promise.all(first.socket.handlers['disconnect']!.map(h => h()))
-    const second = await connect('socket-b', 'conn-1')
+    const second = await connect('socket-b', 'conn-1', first.secret)
 
     // Ownership is unaffected: releasing with the reclaimed connection still succeeds.
     const callback = vi.fn()
     await second.socket.handlers['lock:release']![0]!({ key: 'doc-1' }, callback)
     expect(callback).toHaveBeenCalledWith({ success: true })
+  })
+
+  it('does not let a socket that only knows the public connectionId reclaim it during the grace period', async () => {
+    const victim = await connect('socket-a', 'conn-1')
+    await victim.socket.handlers['lock:claim']![0]!({ key: 'doc-1' }, vi.fn())
+    await Promise.all(victim.socket.handlers['disconnect']!.map(h => h()))
+
+    for (const guess of [undefined, 'not-the-secret']) {
+      const attacker = await connect('socket-evil', 'conn-1', guess)
+      const callback = vi.fn()
+      await attacker.socket.handlers['lock:release']![0]!({ key: 'doc-1' }, callback)
+      expect(callback).toHaveBeenCalledWith({ success: false })
+    }
+    await expect(storage.getItem('_lock:doc-1')).resolves.toEqual(expect.objectContaining({ owner: 'conn-1' }))
   })
 
   it('releases a stale connection\'s locks once the grace period lapses without a reconnect', async () => {
@@ -1502,6 +1394,7 @@ describe('presence', () => {
       toEmits,
       join: vi.fn((room: string) => rooms.add(room)),
       leave: vi.fn((room: string) => rooms.delete(room)),
+      emit: vi.fn(),
       to: vi.fn((r: string | string[]) => ({
         emit: vi.fn((event: string, data: unknown) => {
           toEmits.push({ rooms: Array.isArray(r) ? r : [r], event, data })
@@ -1700,6 +1593,7 @@ describe('rooms', () => {
       handlers,
       join: vi.fn((room: string) => rooms.add(room)),
       leave: vi.fn((room: string) => rooms.delete(room)),
+      emit: vi.fn(),
       to: vi.fn(() => ({ emit: vi.fn() })),
       on: vi.fn((event: string, handler: (...args: unknown[]) => unknown) => {
         (handlers[event] ??= []).push(handler)
