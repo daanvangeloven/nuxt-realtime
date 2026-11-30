@@ -54,6 +54,8 @@ export default defineNuxtConfig({
       autoSubfolderIndex: false,
     },
     externals: {
+      // Rolldown emits a broken relative import for unhead/dist/minify.mjs when unhead is external, so every SSR request 500s
+      inline: ['unhead'],
       traceOptions: {
         ignore: path => !existsSync(resolve('/', path)),
       },
