@@ -2,6 +2,37 @@
 
 Source-verified against `src/runtime/server/plugins/socketio.ts` (`socketio.ts` below) at commit `86ee6c7`. Line numbers refer to that file. "Doc-only" marks claims I could not confirm in source.
 
+## Status after this branch
+
+The audit below describes the baseline at `86ee6c7`. This table says what changed on `feat/secure-by-default`. The module is still in early development and not ready for production use.
+
+| Finding | Status | Commit |
+|---|---|---|
+| §1 Origin check on WebSocket runs after the 101 | Fixed. The check runs in the crossws `upgrade` hook; a bad origin gets a 403 and no 101. | `fc785bb` |
+| §1 No identity check before the transport opens | Fixed with `auth: 'required'` and the `nuxt-realtime:authenticate` hook (polling 403, WebSocket 401). Opt-in. | `fc785bb` |
+| §2 No `socket.data.user` | Fixed. The module sets it from `authenticate` before `io.use()` runs. | `fc785bb` |
+| §2 `identify` cannot reject, skipped without `connectionId` | Partially fixed. `ctx.reject()` and `ctx.user` added. It still only runs when the client sent a `connectionId`; `authenticate` covers every connection. | `fc785bb` |
+| §2 Identity race before `identify` completes | Fixed. No handler runs until `identify` has resolved. | `fc785bb` |
+| §2 Client-supplied `info`, `ownerInfo` broadcast as identity | Fixed. The `nuxt-realtime:project` hook decides what is stored and broadcast; `null` under `auth: 'required'`. | `38cebb9` |
+| §2 `lock:release` `meta` relayed verbatim | Documented limit. It stays client data. | `38cebb9` |
+| §3 `storage:get`, `storage:set`, `storage:subscribe` ungated | Fixed. New `canWrite` hook and `canSubscribe` `kind: 'state'`. Allowed by default unless `auth: 'required'`. | `82d0e8b` |
+| §3 Plain `lock:claim` ungated | Fixed. Gated by `canSubscribe` `kind: 'lock'`. | `82d0e8b` |
+| §3 `canJoinRoom` once per connection | Fixed. Runs on every explicit join, so a reconnect re-checks. | `82d0e8b` |
+| §3 Rate-limit drop leaves the client promise hanging | Fixed. Dropped messages with an ack get a failure answer. | `82d0e8b` |
+| §3 Custom events ungated | Partially fixed. `guard()` gives them the built-in checks, but the app must call it. | `73b7763` |
+| §4 Hook composition is order-dependent | Fixed. Hooks vote on their own context; any deny wins. | `82d0e8b` |
+| §5b `canJoinRoom` not re-run on reconnect | Fixed. | `82d0e8b` |
+| §5b Mid-session deny leaves presence and lock-room channels | Documented limit. Only the `room:` channel is left. | `82d0e8b` |
+| §5c Presence and lock broadcasts stay on one instance | Fixed with Redis. They are relayed over pub/sub. | `30d8f25` |
+| §5d Lock, presence and rooms of a crashed instance | Fixed. Instance liveness key plus `instanceTimeoutMs`. | `30d8f25` |
+| §5d2 Lock lease not refreshed after reconnect | Fixed. The heartbeat reads owned locks from storage. | `30d8f25` |
+| §5e Sticky sessions | Documented limit. Not tested. | docs |
+| §5f `canPublish` `ctx.data` undocumented | Fixed in the docs. | docs |
+| §5g Stale callout in `5.authentication.md` | Fixed in the docs. | docs |
+| §5h Client handling of denials | Partially fixed. `useRealtimePresence().join()` resolves a boolean. `useRealtimeState` already logged the server error and is unchanged. The `*:subscribe` acks exist but the composables do not use them yet. | `82d0e8b` |
+| §5i `canForceRelease` has no `socket` | Fixed. It has `socket` and `user`. | `82d0e8b` |
+| Transport is Node only | Documented limit. | docs |
+
 ## 1. Transport checks
 
 | Transport | Check that runs | Where | Verdict |
