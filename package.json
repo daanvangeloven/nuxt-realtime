@@ -1,7 +1,8 @@
 {
   "name": "nuxt-realtime",
   "version": "0.2.1",
-  "description": "WebSocket integration for Nuxt 3",
+  "description": "WebSockets for Nuxt: realtime shared state, events, presence and locks over Socket.IO",
+  "keywords": ["nuxt", "nuxt-module", "websocket", "websockets", "socket.io", "realtime", "real-time", "multiplayer", "presence", "collaboration", "nitro", "vue"],
   "repository": {
     "type": "git",
     "url": "https://github.com/daanvangeloven/nuxt-realtime"
