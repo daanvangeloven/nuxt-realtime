@@ -1,12 +1,44 @@
-import { defineNuxtModule, addPlugin, createResolver, addServerPlugin, addImportsDir, logger } from '@nuxt/kit'
+import { defineNuxtModule, addPlugin, createResolver, addServerPlugin, addServerImports, addImportsDir, logger } from '@nuxt/kit'
 import type { StorageMounts } from 'nitropack'
 import type { ServerOptions } from 'engine.io'
 import type { Server, Socket } from 'socket.io'
 import type { ReactiveRedisDriverOptions } from './drivers/redis'
 import type { RealtimeLimits } from './runtime/server/utils/guards'
+import type { AuthenticateContext } from './runtime/server/utils/transport'
+
+/** Shared by every gate hook: `user` is the verified `socket.data.user`. */
+interface GateContext {
+  user: unknown
+  socket: Socket
+  /** Vote deny; any deny wins regardless of registration order. */
+  deny: (reason?: string) => void
+  /** `false` denies, `true` allows; starts `undefined` (abstain). */
+  allow?: boolean
+}
 
 declare module 'nitropack' {
   interface NitroRuntimeHooks {
+    /**
+     * Authenticates a connection BEFORE the transport opens: on the Engine.IO polling
+     * handshake and on the WebSocket upgrade (before the 101 response). Set `ctx.user` to
+     * the verified principal; it becomes `socket.data.user` and is visible to every other
+     * hook and to `io.use()` middleware. Call `ctx.reject(reason)` or throw to refuse the
+     * connection (polling: 403, WebSocket: 401). With `auth: 'required'`, a connection whose
+     * `ctx.user` is still empty after all hooks ran is refused too.
+     *
+     * `ctx.event` is an h3 event built from the request, so `getCookie`, `getHeader` and
+     * `useSession` work. It has no usable response: do not call helpers that write one.
+     * The hook may run twice per connection (polling handshake, then WebSocket upgrade).
+     *
+     * @example
+     * ```ts
+     * nitroApp.hooks.hook('nuxt-realtime:authenticate', async (ctx) => {
+     *   const session = await getSession(ctx.event, { password })
+     *   ctx.user = session.data.user
+     * })
+     * ```
+     */
+    'nuxt-realtime:authenticate': (ctx: AuthenticateContext) => void | Promise<void>
     /**
      * Called with the Socket.IO `Server` instance before it is bound to the
      * transport engine and before any `connection` handlers are registered.
@@ -29,13 +61,14 @@ declare module 'nitropack' {
     'nuxt-realtime:io': (io: Server) => void | Promise<void>
 
     /**
-     * Called once per connection, right after a client-supplied `connectionId`
-     * is read from the handshake, before any `lock:*`/`storage:*` listeners
-     * are attached. Mutate `ctx.info` to attach real user data (e.g. looked up
+     * Called once per connection, before any of its `lock:*`/`storage:*` messages
+     * are handled. `ctx.connectionId` is the client-supplied one, or `socket.id`
+     * when the client sent none or an invalid one. Mutate `ctx.info` to attach real user data (e.g. looked up
      * from a session) to the connection registry entry.
      *
-     * This hook cannot reject the connection. Reject unauthenticated sockets
-     * in `nuxt-realtime:io`'s `io.use()` middleware instead, which runs earlier.
+     * `ctx.user` is the verified `socket.data.user`. Call `ctx.reject(reason)` to
+     * disconnect the socket; every message it sent meanwhile is dropped. With
+     * `auth: 'required'` a throwing hook rejects too (otherwise the error is only logged).
      *
      * @example
      * ```ts
@@ -47,12 +80,29 @@ declare module 'nitropack' {
      * })
      * ```
      */
-    'nuxt-realtime:identify': (ctx: { connectionId: string, socket: Socket, info: Record<string, unknown> }) => void | Promise<void>
+    'nuxt-realtime:identify': (ctx: { connectionId: string, socket: Socket, user: unknown, reject: (reason?: string) => void, info: Record<string, unknown> }) => void | Promise<void>
+
+    /**
+     * Decides what presence `info` / lock `ownerInfo` is stored and broadcast. The client's
+     * value only arrives as `ctx.clientInfo` (untrusted); set `ctx.info` to what other clients
+     * may see. `ctx.info` starts as `null` with `auth: 'required'`, else as `clientInfo`.
+     * Snapshots and live broadcasts both carry the projected value. A throwing hook yields
+     * `null`. `lock:release` `meta` is not projected and stays client data.
+     *
+     * @example
+     * ```ts
+     * nitroApp.hooks.hook('nuxt-realtime:publicInfo', (ctx) => {
+     *   const u = ctx.user as { name: string }
+     *   ctx.info = { name: u.name }
+     * })
+     * ```
+     */
+    'nuxt-realtime:publicInfo': (ctx: { kind: 'presence' | 'lock', room?: string, key?: string, user: unknown, connectionId: string, socket: Socket, clientInfo: unknown, info: unknown }) => void | Promise<void>
 
     /**
      * Called before honoring a `lock:forceRelease` request. Set `ctx.allow = true`
-     * to permit it; force-release is denied by default when no handler is
-     * registered, or when the handler leaves `ctx.allow` as `false`.
+     * to permit it; force-release is always denied unless a hook allows it (and no hook
+     * denies). Gate composition: see `nuxt-realtime:canJoinRoom`.
      *
      * @example
      * ```ts
@@ -64,14 +114,19 @@ declare module 'nitropack' {
      * })
      * ```
      */
-    'nuxt-realtime:canForceRelease': (ctx: { key: string, connectionId: string | undefined, currentOwner: string | null, allow: boolean }) => void | Promise<void>
+    'nuxt-realtime:canForceRelease': (ctx: GateContext & { key: string, connectionId: string | undefined, currentOwner: string | null }) => void | Promise<void>
 
     /**
-     * Called before a connection joins a room for the first time (via `room:join`,
-     * `presence:join`, or `lock:claim` with a `room`), the single checkpoint for per-room
-     * auth, instead of gating every handler individually. Allowed by default (unlike
-     * `nuxt-realtime:canForceRelease`, joining a room isn't inherently privileged); set
-     * `ctx.allow = false` to deny. Not re-run for a connection that's already a member.
+     * Called on every explicit room join (`room:join`, `presence:join`, `presence:subscribeRoom`,
+     * `lock:subscribeRoom`; `lock:claim` with a `room` reuses an earlier allow), the single
+     * checkpoint for per-room auth. Clients re-join on reconnect, so a revoked permission takes
+     * effect then.
+     *
+     * Gate composition (shared by `canJoinRoom`, `canSubscribe`, `canPublish`, `canWrite`,
+     * `canForceRelease`): every registered hook runs with its own copy of `ctx` and votes. A hook
+     * denies with `ctx.deny(reason)` or `ctx.allow = false`, allows with `ctx.allow = true`, or
+     * abstains (`ctx.allow` starts `undefined`). Any deny wins, else any allow, else the default:
+     * allow, or deny when `auth: 'required'`. A hook that throws denies.
      *
      * @example
      * ```ts
@@ -83,28 +138,50 @@ declare module 'nitropack' {
      * })
      * ```
      */
-    'nuxt-realtime:canJoinRoom': (ctx: { roomId: string, connectionId: string, socket: Socket, allow: boolean }) => void | Promise<void>
+    'nuxt-realtime:canJoinRoom': (ctx: GateContext & { roomId: string, connectionId: string }) => void | Promise<void>
 
     /**
      * Called before a connection subscribes to an event channel (`event:subscribe`, including
-     * the `event:*` wildcards) or a lock (`lock:subscribe`). Allowed by default; set
-     * `ctx.allow = false` to deny. A hook that throws denies. Without a hook any client can read
-     * every event and every lock owner, so register one if channels carry anything private.
+     * the `event:*` wildcards), a lock (`lock:subscribe`, `lock:claim`; with a `room`,
+     * `canJoinRoom` must allow too) or a state key (`storage:get`, `storage:subscribe`, `kind: 'state'`). Gate
+     * composition: see `nuxt-realtime:canJoinRoom`. Without a hook (and without
+     * `auth: 'required'`) any client can read every event, lock owner and state key.
      *
      * @example
      * ```ts
      * nitroApp.hooks.hook('nuxt-realtime:canSubscribe', (ctx) => {
-     *   if (ctx.kind === 'event') ctx.allow = !ctx.name.startsWith('admin:')
+     *   if (ctx.kind === 'event') ctx.allow = !ctx.name.startsWith('admin:') && ctx.name !== '*'
      * })
      * ```
      */
-    'nuxt-realtime:canSubscribe': (ctx: { kind: 'event' | 'lock', name: string, connectionId: string, socket: Socket, allow: boolean }) => void | Promise<void>
+    'nuxt-realtime:canSubscribe': (ctx: GateContext & { kind: 'event' | 'lock' | 'state', name: string, connectionId: string }) => void | Promise<void>
 
     /**
-     * Called before an `event:publish` is broadcast. Allowed by default; set `ctx.allow = false`
-     * to deny. A hook that throws denies.
+     * Called before an `event:publish` is broadcast. Gate composition: see
+     * `nuxt-realtime:canJoinRoom`.
      */
-    'nuxt-realtime:canPublish': (ctx: { channel: string, data: unknown, connectionId: string, socket: Socket, allow: boolean }) => void | Promise<void>
+    'nuxt-realtime:canPublish': (ctx: GateContext & { channel: string, data: unknown, connectionId: string }) => void | Promise<void>
+
+    /**
+     * Called before a `storage:set` is stored and broadcast, after the reserved-key, size and
+     * key-count checks. `ctx.key` is the normalized key. A deny acks `{ success: false, error }`
+     * and stores nothing. Gate composition: see `nuxt-realtime:canJoinRoom`.
+     */
+    'nuxt-realtime:canWrite': (ctx: GateContext & { key: string, value: unknown, connectionId: string }) => void | Promise<void>
+
+    /**
+     * Called after a state write succeeded, from a client `storage:set` (`source: 'client'`, with
+     * `connectionId`, `socket` and `user`) or from `useRealtimeServer().setState` (`source:
+     * 'server'`). Never fires for a denied or failed write. It is not awaited before the client's
+     * ack and a throwing hook is only logged. `key` is the normalized key.
+     */
+    'nuxt-realtime:afterWrite': (ctx: { key: string, value: unknown, connectionId?: string, socket?: Socket, user?: unknown, source: 'client' | 'server' }) => void | Promise<void>
+
+    /**
+     * Called after an event was published, from a client `event:publish` or from
+     * `useRealtimeServer().publish`. Same guarantees as `nuxt-realtime:afterWrite`.
+     */
+    'nuxt-realtime:afterPublish': (ctx: { channel: string, data: unknown, connectionId?: string, socket?: Socket, user?: unknown, source: 'client' | 'server' }) => void | Promise<void>
 
     /**
      * Called once when a room's membership goes from 0 to 1, the natural place for
@@ -146,6 +223,11 @@ declare module '#app' {
      * Runs again on every reconnect, so a fresh/refreshed token can be supplied
      * each time rather than baked in once at connect time.
      *
+     * `ctx.auth` is sent at Socket.IO CONNECT time, after the transport opened.
+     * `ctx.query` is sent as the Engine.IO handshake query, which the server's
+     * `nuxt-realtime:authenticate` hook can read (`getQuery(ctx.event)`) before the
+     * transport opens. Use it for a token the server must check up front.
+     *
      * @example
      * ```ts
      * // plugins/realtime-auth.client.ts
@@ -156,7 +238,7 @@ declare module '#app' {
      * })
      * ```
      */
-    'nuxt-realtime:auth': (ctx: { auth: Record<string, unknown> }) => void | Promise<void>
+    'nuxt-realtime:auth': (ctx: { auth: Record<string, unknown>, query: Record<string, string> }) => void | Promise<void>
   }
 }
 
@@ -180,6 +262,8 @@ declare module '@nuxt/schema' {
       }
       eventLogSize?: number
       lock: { defaultTtl: number | undefined, staleGraceMs: number }
+      instanceTimeoutMs?: number
+      auth?: 'required'
       limits?: Partial<RealtimeLimits>
     }
   }
@@ -218,6 +302,15 @@ export interface CleanupOptions {
 }
 
 export interface ModuleOptions {
+  /**
+   * `'required'` refuses every connection that no `nuxt-realtime:authenticate` hook
+   * identified (sets `ctx.user`), before the transport opens. Leave unset to keep the
+   * current behavior of accepting anonymous connections.
+   *
+   * @default undefined
+   */
+  auth?: 'required'
+
   /**
    * Abuse limits enforced per connection. Each can be raised or lowered.
    *
@@ -333,6 +426,15 @@ export interface ModuleOptions {
    * Lock-specific configuration. Server-only, none of this reaches the client.
    */
   lock?: LockOptions
+
+  /**
+   * Multi-instance only. Each server instance writes a liveness timestamp every sweep tick; a
+   * connection owned by an instance whose timestamp is older than this (ms), or missing, is
+   * treated as disconnected: after `lock.staleGraceMs` its locks, presence and rooms are released.
+   * Raised (with a warning) to 2.5× the sweep interval (`lock.staleGraceMs / 3`, at least 1 s) when set lower.
+   * @default 30_000
+   */
+  instanceTimeoutMs?: number
 }
 
 export interface LockOptions {
@@ -403,6 +505,7 @@ export default defineNuxtModule<ModuleOptions>({
     }
 
     nuxt.options.runtimeConfig.nuxtRealtime = {
+      auth: options.auth,
       limits: options.limits,
       redis: options.redis,
       socketio: {
@@ -416,10 +519,18 @@ export default defineNuxtModule<ModuleOptions>({
         defaultTtl: options.lock?.defaultTtl,
         staleGraceMs: options.lock?.staleGraceMs ?? 10_000,
       },
+      instanceTimeoutMs: options.instanceTimeoutMs ?? 30_000,
     }
 
     // Add server plugin for socket.io initialization
     addServerPlugin(resolver.resolve('./runtime/server/plugins/socketio'))
+
+    // `guard()` and `useRealtimeServer()` for server code, including other modules' Nitro plugins
+    const context = resolver.resolve('./runtime/server/utils/context')
+    addServerImports([
+      { name: 'guard', from: context },
+      { name: 'useRealtimeServer', from: context },
+    ])
 
     // Add client plugin
     addPlugin(resolver.resolve('./runtime/plugin.client'))

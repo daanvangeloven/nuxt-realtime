@@ -69,27 +69,51 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
   const logger = useRealtimeLogger()
   const connectionId = ref(getOrCreateConnectionId())
 
+  // `auth` is only sent after the transport opened; the server's authenticate hook sees `query`.
+  async function runAuthHook() {
+    const ctx = { auth: { connectionId: connectionId.value } as Record<string, unknown>, query: {} as Record<string, string> }
+    try {
+      await nuxtApp.hooks.callHook('nuxt-realtime:auth', ctx)
+    }
+    catch (error) {
+      logger.error('nuxt-realtime:auth hook failed:', error)
+    }
+    if (typeof ctx.auth.connectionId === 'string') {
+      connectionId.value = ctx.auth.connectionId
+    }
+    return ctx
+  }
+
+  let authCtx: ReturnType<typeof runAuthHook>
+
   // Defaults to window.location.host if no socket url is provided
   const socket: RealtimeSocket = io(socketUrl, {
     path: socketPath || '/socket.io',
-    autoConnect: true,
-    // Re-invoked by socket.io-client on every (re)connection attempt, so a
-    // registered `nuxt-realtime:auth` hook can supply a fresh/refreshed token
-    // each time rather than one baked in at initial connect.
+    // Connected below, once the hook has supplied the handshake query.
+    autoConnect: false,
     auth: async (cb) => {
-      const ctx = { auth: { connectionId: connectionId.value } as Record<string, unknown> }
-      try {
-        await nuxtApp.hooks.callHook('nuxt-realtime:auth', ctx)
-      }
-      catch (error) {
-        logger.error('nuxt-realtime:auth hook failed:', error)
-      }
-      if (typeof ctx.auth.connectionId === 'string') {
-        connectionId.value = ctx.auth.connectionId
-      }
+      const ctx = await authCtx
       const connectionSecret = typeof ctx.auth.connectionId === 'string' ? readConnectionSecret(ctx.auth.connectionId) : undefined
       cb(connectionSecret ? { ...ctx.auth, connectionSecret } : ctx.auth)
     },
+  })
+
+  // Every attempt, first or reconnect, runs the auth hook before Engine.IO opens and reads
+  // `opts.query`. The Manager keeps its own backoff and reconnect events.
+  const open = socket.io.open.bind(socket.io)
+  socket.io.open = socket.io.connect = (fn?: (err?: Error) => void) => {
+    authCtx = runAuthHook()
+    authCtx.then((ctx) => {
+      socket.io.opts.query = ctx.query
+      // socket.disconnect() during the hook: don't open a transport nobody listens on.
+      if (socket.active) open(fn)
+    })
+    return socket.io
+  }
+
+  // After every plugin ran, so hooks registered by app plugins see the first connect too.
+  nuxtApp.hook('app:created', () => {
+    socket.connect()
   })
 
   socket.on('connection:identity', ({ connectionId: id, secret }) => {

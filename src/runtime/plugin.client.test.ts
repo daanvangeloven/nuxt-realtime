@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { Socket } from 'socket.io-client'
 
-let hookHandlers: Array<(ctx: { auth: Record<string, unknown> }) => void | Promise<void>>
+let hookHandlers: Array<(ctx: { auth: Record<string, unknown>, query: Record<string, string> }) => void | Promise<void>>
 let mockSocketUrl: string
 let loggerErrorSpy: ReturnType<typeof vi.fn>
 
@@ -33,17 +33,20 @@ describe('plugin.client - auth passthrough', () => {
   let io: Server
   let httpServer: ReturnType<typeof createServer>
   let capturedAuth: Record<string, unknown> | undefined
+  let capturedQuery: Record<string, unknown> | undefined
 
   beforeEach(async () => {
     vi.resetModules()
     hookHandlers = []
     capturedAuth = undefined
+    capturedQuery = undefined
     loggerErrorSpy = vi.fn()
 
     httpServer = createServer()
     io = new Server(httpServer)
     io.use((socket, next) => {
       capturedAuth = socket.handshake.auth as Record<string, unknown>
+      capturedQuery = socket.handshake.query as Record<string, unknown>
       next()
     })
     io.on('connection', () => {})
@@ -59,20 +62,26 @@ describe('plugin.client - auth passthrough', () => {
     await new Promise<void>(resolve => httpServer.close(() => resolve()))
   })
 
-  async function loadPlugin(): Promise<Socket> {
+  async function loadPlugin(beforeAppCreated?: () => void): Promise<Socket> {
     const { default: pluginFactory } = await import('./plugin.client')
+    const appCreated: Array<() => void> = []
     const nuxtApp = {
+      hook: (name: string, fn: () => void) => {
+        if (name === 'app:created') appCreated.push(fn)
+      },
       hooks: {
         callHook: vi.fn(async (name: string, ctx: unknown) => {
           if (name === 'nuxt-realtime:auth') {
             for (const handler of hookHandlers) {
-              await handler(ctx as { auth: Record<string, unknown> })
+              await handler(ctx as { auth: Record<string, unknown>, query: Record<string, string> })
             }
           }
         }),
       },
     }
     const result = (pluginFactory as unknown as (app: unknown) => { provide: { realtimeSocket: Socket } })(nuxtApp)
+    beforeAppCreated?.()
+    appCreated.forEach(fn => fn())
     return result.provide.realtimeSocket
   }
 
@@ -109,6 +118,64 @@ describe('plugin.client - auth passthrough', () => {
     expect(capturedAuth).toEqual({ connectionId: 'custom-connection-id' })
 
     socket.close()
+  })
+
+  it('sends ctx.query as the handshake query on the first connection', async () => {
+    hookHandlers.push((ctx) => {
+      ctx.query.token = 'abc'
+    })
+    let engineQuery: Record<string, unknown> | undefined
+    io.engine.on('connection', (raw: { request: { _query: Record<string, unknown> } }) => {
+      engineQuery = raw.request._query
+    })
+
+    const socket = await loadPlugin()
+    await new Promise<void>(resolve => socket.on('connect', resolve))
+
+    expect(engineQuery).toMatchObject({ token: 'abc' })
+    expect(capturedQuery).toMatchObject({ token: 'abc' })
+
+    socket.close()
+  })
+
+  it('runs the first auth after app plugins registered their hooks', async () => {
+    const socket = await loadPlugin(() => hookHandlers.push((ctx) => {
+      ctx.auth.token = 'late-plugin'
+    }))
+    await new Promise<void>(resolve => socket.on('connect', resolve))
+
+    expect(capturedAuth).toMatchObject({ token: 'late-plugin' })
+    socket.close()
+  })
+
+  it('refreshes the handshake query before a reconnect attempt', async () => {
+    let n = 0
+    hookHandlers.push((ctx) => {
+      ctx.query.token = `t${++n}`
+    })
+    const socket = await loadPlugin()
+    await new Promise<void>(resolve => socket.on('connect', resolve))
+    expect(capturedQuery).toMatchObject({ token: 't1' })
+
+    // A transport drop, not a server kick, so the client reconnects on its own.
+    for (const s of io.sockets.sockets.values()) s.conn.close()
+    await new Promise<void>(resolve => socket.once('connect', resolve))
+    expect(capturedQuery).toMatchObject({ token: 't2' })
+    socket.close()
+  })
+
+  it('does not open a transport when disconnected while the auth hook is pending', async () => {
+    let release!: () => void
+    hookHandlers.push(() => new Promise<void>(resolve => (release = resolve)))
+    const opened = vi.fn()
+    io.engine.on('connection', opened)
+
+    const socket = await loadPlugin()
+    socket.disconnect()
+    release()
+    await new Promise(resolve => setTimeout(resolve, 200))
+
+    expect(opened).not.toHaveBeenCalled()
   })
 
   it('logs and still connects with a default connectionId when the auth hook throws', async () => {
