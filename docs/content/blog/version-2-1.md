@@ -72,7 +72,7 @@ export default defineNitroPlugin((nitroApp) => {
 })
 ```
 
-See [authorizing subscriptions and publishes](/getting-started/configuration#authorizing-subscriptions-and-publishes).
+See [authorizing subscriptions and publishes](/getting-started/configuration#authorizing-reads-and-writes).
 
 ## Also in this release
 
