@@ -1,7 +1,7 @@
 ---
 seo:
-  title: Nuxt Realtime
-  description: Real-time state synchronization for Nuxt applications using Socket.IO.
+  title: Nuxt Realtime - WebSockets and realtime state for Nuxt
+  description: The WebSocket module for Nuxt. Share reactive state, broadcast events, track presence and lock resources across clients over Socket.IO, with auth and Redis scaling built in.
 ---
 
 ::u-page-hero{class="dark:bg-gradient-to-b from-neutral-900 to-neutral-950"}
