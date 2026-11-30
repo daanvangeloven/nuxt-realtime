@@ -60,7 +60,7 @@ export async function sweepConnections(deps: SweepDeps): Promise<void> {
   for (const [connectionId, conn] of live ?? []) {
     const record = await registry.lookup(connectionId)
     if (record && (record.socketId !== conn.socketId || record.staleAt === null)) continue
-    await registry.register(connectionId, conn.socketId, record?.info ?? conn.info, record?.secret ?? conn.secret, instanceId)
+    await registry.revive(connectionId, conn.socketId, conn.info, conn.secret, instanceId)
   }
 
   for (const connectionId of await registry.listIds()) {

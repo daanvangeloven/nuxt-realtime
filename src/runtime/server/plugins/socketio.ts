@@ -6,7 +6,7 @@ import { Server } from 'socket.io'
 import { defineEventHandler, getQuery, createError } from 'h3'
 import { createTransport } from '../utils/transport'
 import { createRealtimeLogger } from '../utils/logger'
-import { EVENT_CHANNEL, emitLockChanged, emitToRooms, gateFor, publishEvent, relayBroadcasts, registerSocket, runGate, setRealtimeContext, wildcardRooms, writeState } from '../utils/context'
+import { EVENT_CHANNEL, emitLockChanged, emitToRooms, gateFor, publishEvent, relayBroadcasts, registerSocket, reserveKey, runGate, setRealtimeContext, wildcardRooms, writeState } from '../utils/context'
 import { claimLock, getLockOwner, getLockOwnerInfo, getLockRoom, getLocksOwnedBy, getRoomKeys, releaseLock, touchLease } from '../utils/lock'
 import { removeInstanceHeartbeat, sweepConnections, writeInstanceHeartbeat, type LiveConnection } from '../utils/sweep'
 import type { PubSubDriver } from '../utils/pubsub'
@@ -444,12 +444,17 @@ export default defineNitroPlugin(async (nitroApp) => {
         callback?.(fail('Value too large'))
         return
       }
-      if (!writtenKeys.has(normalizedKey) && writtenKeys.size >= limits.maxKeysPerSocket) {
+      const release = reserveKey(writtenKeys, normalizedKey, limits.maxKeysPerSocket)
+      if (!release) {
         callback?.(fail('Too many keys written by this connection'))
         return
       }
-      const verdict = await gateFor(socket, 'write', normalizedKey, value)
+      const verdict = await gateFor(socket, 'write', normalizedKey, value).catch((error) => {
+        release()
+        throw error
+      })
       if (!verdict.allowed) {
+        release()
         callback?.(fail(verdict.reason ?? 'Not allowed to write this key'))
         return
       }
@@ -459,6 +464,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         callback?.({ success: true, status: 'ok' })
       }
       catch (error) {
+        release()
         logger.error('Storage set error:', error)
         callback?.(fail('Error while updating storage value'))
       }

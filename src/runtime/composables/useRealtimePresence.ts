@@ -12,9 +12,10 @@ export interface UseRealtimePresenceOptions<TInfo> {
 
 export interface UseRealtimePresenceReturn<TInfo> {
   /**
-   * Current `{ [connectionId]: info }` for everyone present in the room.
+   * Current `{ [connectionId]: info }` for everyone present in the room. `info` is null for a member
+   * whose info was projected away (e.g. `auth: 'required'` without a `publicInfo` hook).
    */
-  members: Readonly<Ref<Record<string, TInfo>>>
+  members: Readonly<Ref<Record<string, TInfo | null>>>
 
   /**
    * Joins the room with the `info` given to this composable. Resolves `true` when the server
@@ -34,7 +35,7 @@ export interface UseRealtimePresenceReturn<TInfo> {
  */
 export function useRealtimePresence<TInfo = unknown>(room: string, options: UseRealtimePresenceOptions<TInfo> = {}): UseRealtimePresenceReturn<TInfo> {
   const socket = import.meta.client ? useNuxtApp().$realtimeSocket : null
-  const members = ref<Record<string, TInfo>>({}) as Ref<Record<string, TInfo>>
+  const members = ref<Record<string, TInfo | null>>({}) as Ref<Record<string, TInfo | null>>
 
   const handleChanged = (data: PresenceChangedPayload) => {
     if (data.room !== room) return
@@ -43,7 +44,7 @@ export function useRealtimePresence<TInfo = unknown>(room: string, options: UseR
       members.value = rest
     }
     else {
-      members.value = { ...members.value, [data.connectionId]: data.info as TInfo }
+      members.value = { ...members.value, [data.connectionId]: data.info as TInfo | null }
     }
   }
 
@@ -66,7 +67,7 @@ export function useRealtimePresence<TInfo = unknown>(room: string, options: UseR
   // survive one.
   const subscribe = () => {
     socket!.emit('presence:subscribeRoom', room, (snapshot: PresenceSnapshot) => {
-      members.value = snapshot as Record<string, TInfo>
+      members.value = snapshot as Record<string, TInfo | null>
     })
     if (options.info !== undefined) {
       join()
@@ -89,7 +90,7 @@ export function useRealtimePresence<TInfo = unknown>(room: string, options: UseR
   })
 
   return {
-    members: readonly(members) as Readonly<Ref<Record<string, TInfo>>>,
+    members: readonly(members) as Readonly<Ref<Record<string, TInfo | null>>>,
     join,
     leave,
   }

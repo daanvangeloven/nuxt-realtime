@@ -110,6 +110,17 @@ describe('guard and useRealtimeServer', () => {
     expect(await guard(socket, { kind: 'write', name: 'c' })).toEqual({ allowed: false, reason: 'Too many keys written by this connection' })
     expect((await guard(socket, { kind: 'write', name: 'a' })).allowed).toBe(true)
 
+    // Concurrent writes cannot both take the last slot, and a denied write frees its slot.
+    init()
+    const both = await Promise.all([guard(socket, { kind: 'write', name: 'x' }), guard(socket, { kind: 'write', name: 'y' }), guard(socket, { kind: 'write', name: 'z' })])
+    expect(both.map(v => v.allowed)).toEqual([true, true, false])
+    init()
+    hooks['nuxt-realtime:canWrite'] = [(ctx: { deny: () => void }) => ctx.deny()] as never
+    await guard(socket, { kind: 'write', name: 'x' })
+    hooks['nuxt-realtime:canWrite'] = []
+    expect((await guard(socket, { kind: 'write', name: 'p' })).allowed).toBe(true)
+    expect((await guard(socket, { kind: 'write', name: 'q' })).allowed).toBe(true)
+
     socket.rooms.add('event:joined')
     expect(await guard(socket, { kind: 'subscribe', name: 'new' })).toEqual({ allowed: false, reason: 'Too many subscriptions on this connection' })
     expect((await guard(socket, { kind: 'subscribe', name: 'joined' })).allowed).toBe(true)

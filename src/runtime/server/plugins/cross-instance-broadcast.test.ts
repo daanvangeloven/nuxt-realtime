@@ -192,7 +192,7 @@ function suite(name: string, getEnv: () => Env) {
       // A stalls past the timeout, B marks its record stale; A's next tick revives it.
       await wait(150)
       await b.sweep.sweepConnections(bDeps)
-      expect((await registry.lookup('a-conn'))?.staleAt).not.toBeNull()
+      expect(await registry.lookup('a-conn')).toMatchObject({ staleAt: expect.any(Number) })
       const live = new Map([['a-conn', { socketId: 's1', info: null, secret: 'secret' }]])
       await a.sweep.sweepConnections({ ...bDeps, instanceId: 'instance-a', live })
       expect(await registry.lookup('a-conn')).toMatchObject({ socketId: 's1', staleAt: null, secret: 'secret' })

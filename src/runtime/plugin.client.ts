@@ -105,7 +105,8 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
     authCtx = runAuthHook()
     authCtx.then((ctx) => {
       socket.io.opts.query = ctx.query
-      open(fn)
+      // socket.disconnect() during the hook: don't open a transport nobody listens on.
+      if (socket.active) open(fn)
     })
     return socket.io
   }

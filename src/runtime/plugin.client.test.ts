@@ -164,6 +164,20 @@ describe('plugin.client - auth passthrough', () => {
     socket.close()
   })
 
+  it('does not open a transport when disconnected while the auth hook is pending', async () => {
+    let release!: () => void
+    hookHandlers.push(() => new Promise<void>(resolve => (release = resolve)))
+    const opened = vi.fn()
+    io.engine.on('connection', opened)
+
+    const socket = await loadPlugin()
+    socket.disconnect()
+    release()
+    await new Promise(resolve => setTimeout(resolve, 200))
+
+    expect(opened).not.toHaveBeenCalled()
+  })
+
   it('logs and still connects with a default connectionId when the auth hook throws', async () => {
     hookHandlers.push(() => {
       throw new Error('boom')

@@ -110,6 +110,25 @@ describe('ConnectionRegistry', () => {
     expect(registry.isGraceExpired(record!)).toBe(true)
   })
 
+  it('revive and reclaim cannot touch a record while expire is cleaning it up', async () => {
+    await registry.register('conn-1', 'socket-a', null, 'sec', 'i1')
+    await registry.markStale('conn-1', 'socket-a')
+    await wait(70)
+    let duringCleanup: unknown[] = []
+    await registry.expire('conn-1', 'sweeper', async () => {
+      await registry.revive('conn-1', 'socket-a', null, 'sec', 'i1')
+      duringCleanup = [await registry.reclaim('conn-1', 'socket-b', 'sec'), (await registry.lookup('conn-1'))?.staleAt]
+    })
+    expect(duringCleanup).toEqual([false, expect.any(Number)])
+    expect(await registry.lookup('conn-1')).toBeNull()
+
+    // Outside an expiry, revive restores the owning socket's stale record.
+    await registry.register('conn-2', 'socket-c', { n: 1 }, 'sec', 'i1')
+    await registry.markStale('conn-2', 'socket-c')
+    await registry.revive('conn-2', 'socket-c', null, undefined, 'i1')
+    expect(await registry.lookup('conn-2')).toEqual({ socketId: 'socket-c', info: { n: 1 }, staleAt: null, secret: 'sec', instanceId: 'i1' })
+  })
+
   it('remove deletes the entry', async () => {
     await registry.register('conn-1', 'socket-a')
     await registry.remove('conn-1')
