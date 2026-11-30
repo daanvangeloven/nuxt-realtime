@@ -143,3 +143,15 @@ describe('ConnectionRegistry', () => {
     })
   })
 })
+
+describe('ConnectionRegistry instanceId', () => {
+  it('stores the instance on register and moves it on reclaim', async () => {
+    const root = createStorage({ driver: memoryDriver() })
+    const registry = createConnectionRegistry(root, { staleGraceMs: 50 })
+    await registry.register('c', 's1', null, 'secret', 'instance-a')
+    expect((await registry.lookup('c'))?.instanceId).toBe('instance-a')
+    await registry.markStale('c', 's1')
+    expect(await registry.reclaim('c', 's2', 'secret', 'instance-b')).toBe(true)
+    expect((await registry.lookup('c'))?.instanceId).toBe('instance-b')
+  })
+})

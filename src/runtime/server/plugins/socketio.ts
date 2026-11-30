@@ -6,13 +6,14 @@ import { Server } from 'socket.io'
 import { defineEventHandler, getQuery, createError } from 'h3'
 import { createTransport } from '../utils/transport'
 import { createRealtimeLogger } from '../utils/logger'
-import { EVENT_CHANNEL, gateFor, publishEvent, registerSocket, runGate, setRealtimeContext, wildcardRooms, writeState } from '../utils/context'
+import { EVENT_CHANNEL, emitToRooms, gateFor, publishEvent, relayBroadcasts, registerSocket, runGate, setRealtimeContext, wildcardRooms, writeState } from '../utils/context'
 import { claimLock, getLockOwner, getLockOwnerInfo, getLockRoom, getLocksOwnedBy, getRoomKeys, releaseLock, touchLease } from '../utils/lock'
+import { removeInstanceHeartbeat, sweepConnections, writeInstanceHeartbeat } from '../utils/sweep'
 import type { PubSubDriver } from '../utils/pubsub'
 import { createConnectionRegistry } from '../utils/connection-registry'
 import { DEFAULT_LIMITS, isOriginAllowed, isReservedKey as isReservedKeyWithin, isValidKey as isValidKeyWithin, isWithinSize, normalizeStorageKey, type RealtimeLimits } from '../utils/guards'
-import { getPresenceSnapshot, getRoomsForConnection as getPresenceRoomsForConnection, joinPresence, leavePresence } from '../utils/presence'
-import { getRoomsForConnection, isRoomMember, joinRoom, leaveRoom } from '../utils/room-registry'
+import { getPresenceSnapshot, joinPresence, leavePresence } from '../utils/presence'
+import { isRoomMember, joinRoom, leaveRoom } from '../utils/room-registry'
 import type { LockClaimPayload, LockReleasePayload, LockRoomSnapshot, PresenceJoinPayload } from '../../types'
 import { devtoolsState, createEventLog, getConnectionSummaries, getStorageSnapshot, getLockSnapshot, getPresenceOverview, getRoomMembershipSnapshot, type DevtoolsEventType, type DevtoolsIoLike } from '../utils/devtools-state'
 
@@ -111,7 +112,10 @@ export default defineNitroPlugin(async (nitroApp) => {
   const internal = useStorage('_nuxt-realtime')
   const registry = createConnectionRegistry(internal, { staleGraceMs })
 
-  setRealtimeContext({ io, hooks: nitroApp.hooks as never, limits, authRequired, pubsub, storage, internal, logger })
+  const instanceId = pubsub?.instanceId ?? randomUUID()
+  const instanceTimeoutMs = (config as { nuxtRealtime?: { instanceTimeoutMs?: number } }).nuxtRealtime?.instanceTimeoutMs ?? 30_000
+  let heartbeatReady: Promise<void> | undefined
+  setRealtimeContext({ io, hooks: nitroApp.hooks as never, limits, authRequired, pubsub, storage, internal, logger, instanceId })
 
   // Cross-server sync: watch for writes from other server instances and broadcast
   // to locally subscribed Socket.IO clients. Drivers that don't support native
@@ -152,10 +156,12 @@ export default defineNitroPlugin(async (nitroApp) => {
   // to locally subscribed Socket.IO clients. When no pub/sub is configured the
   // event system falls back to single-server behavior.
   let unsubscribeEvents: (() => void) | null = null
+  let unsubscribeBroadcasts: (() => void) | null = null
   let cleanupIntervalId: ReturnType<typeof setInterval> | null = null
   let graceSweepIntervalId: ReturnType<typeof setInterval> | null = null
 
   if (pubsub) {
+    unsubscribeBroadcasts = relayBroadcasts()
     unsubscribeEvents = pubsub.subscribe(EVENT_CHANNEL, (message) => {
       try {
         const { channel, data, origin } = JSON.parse(message) as { channel: string, data: unknown, origin: string }
@@ -191,6 +197,8 @@ export default defineNitroPlugin(async (nitroApp) => {
       await unwatch()
     }
     unsubscribeEvents?.()
+    unsubscribeBroadcasts?.()
+    await removeInstanceHeartbeat(internal, instanceId).catch(() => {})
     await pubsub?.dispose()
   })
 
@@ -266,7 +274,11 @@ export default defineNitroPlugin(async (nitroApp) => {
       if (typeof identifyCtx.connectionId === 'string' && identifyCtx.connectionId.length > 0) {
         connectionId = identifyCtx.connectionId
       }
-      const reclaimed = await registry.reclaim(connectionId, socket.id, connectionSecret)
+      // Peers read a missing liveness key as a dead instance, so it must exist before the first
+      // record naming this instance does (the sweep tick may be seconds away).
+      heartbeatReady ??= writeInstanceHeartbeat(internal, instanceId)
+      await heartbeatReady
+      const reclaimed = await registry.reclaim(connectionId, socket.id, connectionSecret, instanceId)
       if (!reclaimed) {
         // Either unclaimed (fresh id), owned by a different live socket, or a stale record whose
         // reconnect secret didn't match. In the latter two registering over it would hijack that
@@ -281,7 +293,7 @@ export default defineNitroPlugin(async (nitroApp) => {
           // The id is public (broadcast as lock/presence owner), so reclaiming it after a
           // disconnect requires this secret, which only this client ever receives.
           const secret = randomUUID()
-          await registry.register(connectionId, socket.id, identifyCtx.info, secret)
+          await registry.register(connectionId, socket.id, identifyCtx.info, secret, instanceId)
           socket.emit('connection:identity', { connectionId, secret })
         }
       }
@@ -482,7 +494,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         const storageRooms = [...socket.rooms].filter(r => r.startsWith('key:'))
         await Promise.all([
           ...storageRooms.map(room => touchLease(internal, room.slice('key:'.length))),
-          ...[...ownedLocks].map(key => touchLease(internal, `_lock:${key}`)),
+          ...(await getLocksOwnedBy(internal, identity)).map(key => touchLease(internal, `_lock:${key}`)),
         ])
       }
       catch (error) {
@@ -518,7 +530,7 @@ export default defineNitroPlugin(async (nitroApp) => {
           ownedLocks.add(key)
           const rooms = [`lock:${key}`]
           if (room) rooms.push(`lockroom:${room}`)
-          socket.to(rooms).emit('lock:changed', { key, owner: identity, ownerInfo: projectedInfo ?? null, room })
+          await emitToRooms(rooms, 'lock:changed', { key, owner: identity, ownerInfo: projectedInfo ?? null, room }, socket)
           record('lock:claim', socket.id, key)
         }
         if (callback) {
@@ -546,7 +558,7 @@ export default defineNitroPlugin(async (nitroApp) => {
           ownedLocks.delete(key)
           const rooms = [`lock:${key}`]
           if (room) rooms.push(`lockroom:${room}`)
-          socket.to(rooms).emit('lock:changed', { key, owner: null, changed: changed ?? false, meta, room: room ?? undefined })
+          await emitToRooms(rooms, 'lock:changed', { key, owner: null, changed: changed ?? false, meta, room: room ?? undefined }, socket)
           record('lock:release', socket.id, key)
         }
         if (callback) {
@@ -647,7 +659,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         if (released) {
           const rooms = [`lock:${key}`]
           if (room) rooms.push(`lockroom:${room}`)
-          io.to(rooms).emit('lock:changed', { key, owner: null, room: room ?? undefined })
+          await emitToRooms(rooms, 'lock:changed', { key, owner: null, room: room ?? undefined })
           record('lock:forceRelease', socket.id, key)
         }
         if (callback) callback({ success: released })
@@ -675,7 +687,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         await joinPresence(internal, room, identity, projectedInfo ?? null)
         presenceRooms.add(room)
         socket.join(`presence:${room}`)
-        socket.to(`presence:${room}`).emit('presence:changed', { room, connectionId: identity, info: projectedInfo ?? null })
+        await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId: identity, info: projectedInfo ?? null }, socket)
         record('presence:join', socket.id, room)
         if (callback) callback({ success: true })
       }
@@ -696,7 +708,7 @@ export default defineNitroPlugin(async (nitroApp) => {
         presenceRooms.delete(room)
         socket.leave(`presence:${room}`)
         if (existed) {
-          socket.to(`presence:${room}`).emit('presence:changed', { room, connectionId: identity, info: null })
+          await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId: identity, info: null }, socket)
           record('presence:leave', socket.id, room)
         }
         if (callback) callback({ success: true })
@@ -793,13 +805,13 @@ export default defineNitroPlugin(async (nitroApp) => {
           if (released) {
             const rooms = [`lock:${key}`]
             if (room) rooms.push(`lockroom:${room}`)
-            socket.to(rooms).emit('lock:changed', { key, owner: null, room: room ?? undefined })
+            await emitToRooms(rooms, 'lock:changed', { key, owner: null, room: room ?? undefined }, socket)
           }
         }))
         await Promise.all([...presenceRooms].map(async (room) => {
           const existed = await leavePresence(internal, room, socket.id)
           if (existed) {
-            socket.to(`presence:${room}`).emit('presence:changed', { room, connectionId: socket.id, info: null })
+            await emitToRooms([`presence:${room}`], 'presence:changed', { room, connectionId: socket.id, info: null }, socket)
           }
         }))
         await Promise.all([...joinedRooms].map(async (roomId) => {
@@ -907,7 +919,7 @@ export default defineNitroPlugin(async (nitroApp) => {
               if (released) {
                 const rooms = [`lock:${key}`]
                 if (room) rooms.push(`lockroom:${room}`)
-                io.to(rooms).emit('lock:changed', { key, owner: null, room: room ?? undefined })
+                await emitToRooms(rooms, 'lock:changed', { key, owner: null, room: room ?? undefined })
               }
             }
             logger.debug(`Cleaned up idle lock: ${key}`)
@@ -935,49 +947,16 @@ export default defineNitroPlugin(async (nitroApp) => {
     const jitter = sweepInterval * 0.1
     const interval = sweepInterval + Math.random() * jitter * 2 - jitter
 
+    const sweepDeps = {
+      internal,
+      registry,
+      instanceId,
+      instanceTimeoutMs,
+      onRoomEmpty: (roomId: string) => nitroApp.hooks.callHook('nuxt-realtime:roomEmpty', { roomId }),
+    }
     graceSweepIntervalId = setInterval(async () => {
       try {
-        for (const connectionId of await registry.listIds()) {
-          const record = await registry.lookup(connectionId)
-          if (!record || !registry.isGraceExpired(record)) continue
-
-          const keys = await getLocksOwnedBy(internal, connectionId)
-          await Promise.all(keys.map(async (key) => {
-            const room = await getLockRoom(internal, key)
-            const released = await releaseLock(internal, key, connectionId)
-            if (released) {
-              const rooms = [`lock:${key}`]
-              if (room) rooms.push(`lockroom:${room}`)
-              io.to(rooms).emit('lock:changed', { key, owner: null, room: room ?? undefined })
-            }
-          }))
-
-          const presenceRoomsHeld = await getPresenceRoomsForConnection(internal, connectionId)
-          await Promise.all(presenceRoomsHeld.map(async (room) => {
-            const existed = await leavePresence(internal, room, connectionId)
-            if (existed) {
-              io.to(`presence:${room}`).emit('presence:changed', { room, connectionId, info: null })
-            }
-          }))
-
-          const memberOfRooms = await getRoomsForConnection(internal, connectionId)
-          await Promise.all(memberOfRooms.map(async (roomId) => {
-            const { left, nowEmpty } = await leaveRoom(internal, roomId, connectionId)
-            if (left && nowEmpty) {
-              await nitroApp.hooks.callHook('nuxt-realtime:roomEmpty', { roomId })
-            }
-          }))
-
-          // Re-check right before removing: releasing the locks/presence/rooms above (a full
-          // key scan plus N releases) takes long enough that a reconnect could have reclaimed this
-          // connectionId in the meantime. Removing unconditionally would wipe out that fresh
-          // reclaim, and since markStale() is a no-op on a missing record, a later disconnect
-          // would never re-enter the grace period, so those locks would then never be released.
-          const stillExpired = await registry.lookup(connectionId)
-          if (stillExpired && registry.isGraceExpired(stillExpired)) {
-            await registry.remove(connectionId)
-          }
-        }
+        await sweepConnections(sweepDeps)
       }
       catch (error) {
         logger.error('Connection grace-period sweep error:', error)

@@ -6,6 +6,7 @@ import { touchLease } from './lock'
 import type { PubSubDriver } from './pubsub'
 
 export const EVENT_CHANNEL = 'nuxt-realtime:events'
+export const BROADCAST_CHANNEL = 'nuxt-realtime:broadcast'
 
 /**
  * Returns all Socket.IO room names that should receive an event published to `channel`.
@@ -36,6 +37,8 @@ export interface RealtimeContext {
   /** Module state mount, never addressable from a socket event. */
   internal: Storage
   logger: { error: (...args: unknown[]) => void }
+  /** This server's id in cross-instance messages and liveness records. */
+  instanceId: string
 }
 
 /** Per-socket state the built-in handlers and `guard()` must share (same limiter, same identity). */
@@ -147,6 +150,38 @@ export async function publishEvent(channel: string, data: unknown, socket?: Sock
   ;(socket && !includeSelf ? socket.to(rooms) : c.io.to(rooms)).emit('event:received', { channel, data })
   if (c.pubsub) await c.pubsub.publish(EVENT_CHANNEL, { channel, data, origin: c.pubsub.instanceId })
   fireAfter('nuxt-realtime:afterPublish', { channel, data }, socket)
+}
+
+/**
+ * Emits to Socket.IO rooms on this instance and on every other one. Room membership is per
+ * instance (no adapter), so lock and presence changes would otherwise reach only the clients
+ * connected to the instance that made them. `exceptSocket` keeps `socket.to()` semantics
+ * locally (the sender is skipped); other instances deliver to everyone in the rooms.
+ */
+export async function emitToRooms(rooms: string[], event: string, payload: unknown, exceptSocket?: Socket): Promise<void> {
+  const c = requireContext()
+  ;(exceptSocket ? exceptSocket.to(rooms) : c.io.to(rooms)).emit(event, payload)
+  if (!c.pubsub) return
+  try {
+    await c.pubsub.publish(BROADCAST_CHANNEL, { rooms, event, payload, origin: c.instanceId })
+  }
+  catch (error) {
+    c.logger.error('Broadcast relay: publish failed', error)
+  }
+}
+
+/** Re-emits broadcasts from other instances to local sockets. Returns the unsubscribe function. */
+export function relayBroadcasts(): () => void {
+  const c = requireContext()
+  return c.pubsub!.subscribe(BROADCAST_CHANNEL, (message) => {
+    try {
+      const { rooms, event, payload, origin } = JSON.parse(message) as { rooms: string[], event: string, payload: unknown, origin: string }
+      if (origin !== c.instanceId) c.io.to(rooms).emit(event, payload)
+    }
+    catch (error) {
+      c.logger.error('Broadcast relay: failed to parse pub/sub message', error)
+    }
+  })
 }
 
 function checkKey(key: unknown, reserved: boolean): string {

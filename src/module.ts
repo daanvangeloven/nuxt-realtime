@@ -270,6 +270,7 @@ declare module '@nuxt/schema' {
       }
       eventLogSize?: number
       lock: { defaultTtl: number | undefined, staleGraceMs: number }
+      instanceTimeoutMs?: number
       auth?: 'required'
       limits?: Partial<RealtimeLimits>
     }
@@ -433,6 +434,15 @@ export interface ModuleOptions {
    * Lock-specific configuration. Server-only, none of this reaches the client.
    */
   lock?: LockOptions
+
+  /**
+   * Multi-instance only. Each server instance writes a liveness timestamp every sweep tick; a
+   * connection owned by an instance whose timestamp is older than this (ms), or missing, is
+   * treated as disconnected: after `lock.staleGraceMs` its locks, presence and rooms are released.
+   * Keep it well above the sweep interval (`lock.staleGraceMs / 3`, at least 1 s).
+   * @default 30_000
+   */
+  instanceTimeoutMs?: number
 }
 
 export interface LockOptions {
@@ -517,6 +527,7 @@ export default defineNuxtModule<ModuleOptions>({
         defaultTtl: options.lock?.defaultTtl,
         staleGraceMs: options.lock?.staleGraceMs ?? 10_000,
       },
+      ...{ instanceTimeoutMs: options.instanceTimeoutMs ?? 30_000 },
     }
 
     // Add server plugin for socket.io initialization
