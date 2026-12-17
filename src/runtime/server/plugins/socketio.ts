@@ -133,17 +133,15 @@ export default defineNitroPlugin(async (nitroApp) => {
   // to locally subscribed Socket.IO clients. Drivers that don't support native
   // watch (e.g. memory) still work updates are just local to each instance.
   //
-  // NOTE: prefixStorage() does not wrap `watch`, so storage.watch() delegates to
-  // the root storage and keys arrive with the full "nuxt-realtime:" prefix.
-  // Strip it before using the key with the namespaced `storage` or room names.
-  const STORAGE_PREFIX = 'nuxt-realtime:'
-  const unwatch = await storage.watch(async (event, key) => {
+  // Watch the mount's own driver, not storage.watch(): that delegates to the root storage,
+  // which starts the watcher of every mount, including Nitro's dev `root` fs mount, and
+  // chokidar then crawls the whole project folder (#93). Driver keys are mount-relative.
+  const { driver } = useStorage().getMount('nuxt-realtime:')
+  const unwatch = await driver.watch?.(async (event, rawKey) => {
     try {
       if (event !== 'update' && event !== 'remove') return
-      if (!key.startsWith(STORAGE_PREFIX)) return
 
-      const relKey = key.slice(STORAGE_PREFIX.length)
-
+      const relKey = normalizeStorageKey(rawKey)
       const value = await storage.getItem(relKey)
       const room = `key:${relKey}`
       if (io.sockets.adapter.rooms.has(room)) {
@@ -918,6 +916,8 @@ export default defineNitroPlugin(async (nitroApp) => {
           }
 
           await storage.removeItem(dataKey)
+          // Local clients are told here; other instances hear it through the driver's watch.
+          io.to(`key:${dataKey}`).emit('storage:updated', { key: dataKey, value: null })
           logger.debug(`Cleaned up idle key: ${dataKey}`)
         }
       }
