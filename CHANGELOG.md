@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.1
+
+[compare changes](https://github.com/daanvangeloven/nuxt-realtime/compare/v0.3.0...v0.3.1)
+
+### 🩹 Fixes
+
+- Watch only the nuxt-realtime storage mount ([#93](https://github.com/daanvangeloven/nuxt-realtime/pull/93))
+- Update dependencies and fix all `pnpm audit` advisories ([#95](https://github.com/daanvangeloven/nuxt-realtime/pull/95))
+
+### 🤖 CI
+
+- Publish next prerelease on push to master ([f76302b](https://github.com/daanvangeloven/nuxt-realtime/commit/f76302b))
+
+### ❤️ Contributors
+
+- Daanvangeloven <daanvangeloven@gmail.com>
+
 ## v0.3.0
 
 [compare changes](https://github.com/daanvangeloven/nuxt-realtime/compare/v0.2.1...v0.3.0)
