@@ -46,7 +46,7 @@ function createRealtimeTestStorages(): { client: Storage, internal: Storage } {
 
 describe('storage:get/set/subscribe reject every internal prefix and invalid key shape', () => {
   let storageMock: {
-    watch: ReturnType<typeof vi.fn>
+    getMount: () => { driver: object }
     setItem: ReturnType<typeof vi.fn>
     getItem: ReturnType<typeof vi.fn>
     getKeys: ReturnType<typeof vi.fn>
@@ -60,7 +60,7 @@ describe('storage:get/set/subscribe reject every internal prefix and invalid key
     vi.resetModules()
 
     storageMock = {
-      watch: vi.fn().mockResolvedValue(vi.fn()),
+      getMount: () => ({ driver: {} }),
       setItem: vi.fn(),
       getItem: vi.fn(),
       getKeys: vi.fn().mockResolvedValue([]),
@@ -168,7 +168,7 @@ describe('storage:get/set/subscribe reject every internal prefix and invalid key
 
 describe('storage:get/set/subscribe still work for ordinary, non-underscore-prefixed keys', () => {
   let storageMock: {
-    watch: ReturnType<typeof vi.fn>
+    getMount: () => { driver: object }
     setItem: ReturnType<typeof vi.fn>
     getItem: ReturnType<typeof vi.fn>
     getKeys: ReturnType<typeof vi.fn>
@@ -185,7 +185,7 @@ describe('storage:get/set/subscribe still work for ordinary, non-underscore-pref
     vi.resetModules()
 
     storageMock = {
-      watch: vi.fn().mockResolvedValue(vi.fn()),
+      getMount: () => ({ driver: {} }),
       setItem: vi.fn(),
       getItem: vi.fn(),
       getKeys: vi.fn().mockResolvedValue([]),

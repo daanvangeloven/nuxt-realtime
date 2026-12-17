@@ -62,7 +62,7 @@ describe('serverOptions passthrough', () => {
         },
       }),
       useStorage: () => ({
-        watch: vi.fn().mockResolvedValue(vi.fn()),
+        getMount: () => ({ driver: {} }),
         setItem: vi.fn(),
         getItem: vi.fn(),
         getKeys: vi.fn().mockResolvedValue([]),
@@ -130,7 +130,7 @@ describe('custom socketio.path', () => {
         },
       }),
       useStorage: () => ({
-        watch: vi.fn().mockResolvedValue(vi.fn()),
+        getMount: () => ({ driver: {} }),
         setItem: vi.fn(),
         getItem: vi.fn(),
         getKeys: vi.fn().mockResolvedValue([]),
@@ -195,7 +195,7 @@ describe('default socketio path', () => {
         nuxtRealtime: {},
       }),
       useStorage: () => ({
-        watch: vi.fn().mockResolvedValue(vi.fn()),
+        getMount: () => ({ driver: {} }),
         setItem: vi.fn(),
         getItem: vi.fn(),
         getKeys: vi.fn().mockResolvedValue([]),
@@ -254,7 +254,7 @@ describe('nuxt-realtime:io hook', () => {
         nuxtRealtime: {},
       }),
       useStorage: () => ({
-        watch: vi.fn().mockResolvedValue(vi.fn()),
+        getMount: () => ({ driver: {} }),
         setItem: vi.fn(),
         getItem: vi.fn(),
         getKeys: vi.fn().mockResolvedValue([]),
@@ -321,6 +321,63 @@ describe('nuxt-realtime:io hook', () => {
     await (pluginFactory as unknown as (app: unknown) => Promise<void>)(nitroApp)
 
     expect(capturedIo).toBeDefined()
+  })
+})
+
+describe('storage watch', () => {
+  afterEach(() => {
+    vi.resetModules()
+  })
+
+  // #93: a root-level watch starts the watcher of every mount, in dev also Nitro's fs mount of the project root.
+  it('watches only the nuxt-realtime mount and relays its changes', async () => {
+    vi.resetModules()
+    const emits: { room: string, event: string, data: unknown }[] = []
+    let notify: (event: string, key: string) => void = () => {}
+    const ownWatch = vi.fn((cb: typeof notify) => {
+      notify = cb
+      return () => {}
+    })
+    const otherWatch = vi.fn(() => () => {})
+    const root = createStorage()
+    root.mount('nuxt-realtime', { ...memoryDriver(), watch: ownWatch } as never)
+    root.mount('root', { ...memoryDriver(), watch: otherWatch } as never)
+
+    vi.doMock('engine.io', () => ({ Server: vi.fn() }))
+    vi.doMock('socket.io', () => {
+      const IoServer = vi.fn()
+      IoServer.prototype.bind = vi.fn()
+      IoServer.prototype.use = vi.fn()
+      IoServer.prototype.on = vi.fn()
+      IoServer.prototype.sockets = { adapter: { rooms: { has: () => true } } }
+      IoServer.prototype.to = vi.fn((room: string) => ({ emit: (event: string, data: unknown) => emits.push({ room, event, data }) }))
+      return { Server: IoServer }
+    })
+    vi.doMock('h3', () => ({ defineEventHandler: vi.fn().mockReturnValue({}) }))
+    vi.doMock('../utils/logger', () => ({
+      createRealtimeLogger: vi.fn().mockReturnValue({ debug: vi.fn(), error: vi.fn(), warn: vi.fn(), info: vi.fn() }),
+    }))
+    vi.doMock('nitropack/runtime', () => ({
+      defineNitroPlugin: (factory: (app: unknown) => unknown) => factory,
+      useRuntimeConfig: () => ({
+        public: { nuxtRealtime: { cleanup: false, logging: { level: null, format: 'text' } } },
+        nuxtRealtime: {},
+      }),
+      useStorage: (base?: string) => (base ? prefixStorage(root, base) : root),
+    }))
+
+    const { default: pluginFactory } = await import('./socketio')
+    await (pluginFactory as unknown as (app: unknown) => Promise<void>)({
+      hooks: { hook: vi.fn(), callHook: vi.fn() },
+      router: { use: vi.fn() },
+    })
+
+    expect(ownWatch).toHaveBeenCalledOnce()
+    expect(otherWatch).not.toHaveBeenCalled()
+
+    await root.setItem('nuxt-realtime:counter', 7)
+    notify('update', 'counter')
+    await vi.waitFor(() => expect(emits).toEqual([{ room: 'key:counter', event: 'storage:updated', data: { key: 'counter', value: 7 } }]))
   })
 })
 
@@ -941,7 +998,7 @@ describe('devtools instrumentation', () => {
         nuxtRealtime: { eventLogSize: 50 },
       }),
       useStorage: () => ({
-        watch: vi.fn().mockResolvedValue(vi.fn()),
+        getMount: () => ({ driver: {} }),
         setItem: vi.fn(),
         getItem: vi.fn(),
         getKeys: vi.fn().mockResolvedValue([]),

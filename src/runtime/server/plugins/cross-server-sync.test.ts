@@ -67,13 +67,13 @@ type SharedStorage = ReturnType<typeof createSharedReactiveStorage>
 /**
  * Creates a minimal Socket.IO server that mirrors the watch-integration logic
  * from `socketio.ts`, but without Nitro/unstorage. The shared storage's
- * `watch()` call simulates what `storage.watch()` does in the plugin.
+ * `watch()` call simulates the mount driver's `watch()` in the plugin.
  */
 function createServerInstance(sharedStorage: SharedStorage, instanceId: string) {
   const httpServer = createServer()
   const io = new Server(httpServer)
 
-  // Mirrors the storage.watch() call in socketio.ts
+  // Mirrors the driver watch in socketio.ts
   const unwatch = sharedStorage.watch(instanceId, (event, key) => {
     if (event !== 'update' && event !== 'remove') return
     if (key.startsWith('_lease:')) return
