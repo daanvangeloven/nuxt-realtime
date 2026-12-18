@@ -116,6 +116,30 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
     socket.connect()
   })
 
+  // A browser hides the status of a refused WebSocket handshake, so Socket.IO retries a 401 forever, as if
+  // the server were down. Ask the server why; only a definite 401 stops the retries.
+  socket.on('connect_error', async () => {
+    // Not active: a Socket.IO middleware refused the connection, and the client already gave up.
+    if (!socket.active) return
+    const { query } = await authCtx
+    // Must match the server's probe route in socketio.ts.
+    const probe = new URL(`${(socketPath || '/socket.io').replace(/\/$/, '')}/auth`, (socketUrl || location.href).replace(/^ws/, 'http'))
+    for (const [name, value] of Object.entries(query)) probe.searchParams.set(name, value)
+    const response = await fetch(probe, { credentials: 'include' }).catch(() => undefined)
+    // Reconnected or closed while the probe ran: nothing to stop.
+    if (response?.status !== 401 || !socket.active || socket.connected) return
+
+    socket.disconnect()
+    const { reason } = await response.json().catch(() => ({})) as { reason?: string }
+    logger.debug('Realtime connection refused, not retrying:', reason)
+    try {
+      await nuxtApp.hooks.callHook('nuxt-realtime:unauthorized', { reason })
+    }
+    catch (error) {
+      logger.error('nuxt-realtime:unauthorized hook failed:', error)
+    }
+  })
+
   socket.on('connection:identity', ({ connectionId: id, secret }) => {
     storeConnectionSecret(id, secret)
   })

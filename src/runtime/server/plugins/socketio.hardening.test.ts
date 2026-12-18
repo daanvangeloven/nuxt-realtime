@@ -79,7 +79,12 @@ describe('socketio plugin hardening', () => {
         callHookWith: (caller: (fns: Handler[], args: unknown[]) => unknown, name: string, ...args: unknown[]) =>
           caller([...(hooks[name] ?? [])], args),
       },
-      router: { use: (_path: string, handler: typeof routeHandler) => (routeHandler = handler) },
+      router: {
+        use: (path: string, handler: typeof routeHandler) => {
+          // The auth probe is registered on `<path>auth`.
+          if (path.endsWith('/')) routeHandler = handler
+        },
+      },
     })
 
     handlers = {}

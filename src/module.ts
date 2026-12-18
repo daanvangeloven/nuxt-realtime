@@ -239,6 +239,25 @@ declare module '#app' {
      * ```
      */
     'nuxt-realtime:auth': (ctx: { auth: Record<string, unknown>, query: Record<string, string> }) => void | Promise<void>
+    /**
+     * Called when the server refused the connection because of its credentials (a `401` from
+     * `nuxt-realtime:authenticate`), for example after the session expired. The client has stopped
+     * reconnecting; call `$realtimeSocket.connect()` once the user is signed in again.
+     *
+     * Not called while the server is unreachable or the origin is refused: those keep retrying.
+     *
+     * @example
+     * ```ts
+     * // plugins/realtime-auth.client.ts
+     * export default defineNuxtPlugin((nuxtApp) => {
+     *   nuxtApp.hook('nuxt-realtime:unauthorized', async () => {
+     *     await signInAgain()
+     *     nuxtApp.$realtimeSocket.connect()
+     *   })
+     * })
+     * ```
+     */
+    'nuxt-realtime:unauthorized': (ctx: { reason?: string }) => void | Promise<void>
   }
 }
 
