@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.2
+
+[compare changes](https://github.com/daanvangeloven/nuxt-realtime/compare/v0.3.1...v0.3.2)
+
+### 🩹 Fixes
+
+- **core:** Stop reconnecting when the server refuses the credentials ([#97](https://github.com/daanvangeloven/nuxt-realtime/pull/97))
+
+### ❤️ Contributors
+
+- Daanvangeloven <daanvangeloven@gmail.com>
+
 ## v0.3.1
 
 [compare changes](https://github.com/daanvangeloven/nuxt-realtime/compare/v0.3.0...v0.3.1)
