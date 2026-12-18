@@ -956,6 +956,8 @@ export default defineNitroPlugin(async (nitroApp) => {
   }
 
   nitroApp.router.use(socketRoutePath, transport.createHandler(engine))
+  // Must match the client's probe url in plugin.client.ts.
+  nitroApp.router.use(`${socketRoutePath}auth`, transport.createAuthProbe())
 
   // Dumps all storage/connections/locks for the DevTools "Realtime" tab, so gate on the
   // build-time dev flag too, since devtoolsEnabled is public runtime config and can be

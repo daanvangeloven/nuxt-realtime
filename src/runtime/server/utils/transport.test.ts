@@ -21,7 +21,7 @@ let cleanup: Array<() => void> = []
 async function start(opts: { authRequired?: boolean } = {}) {
   const hooks: Hook[] = []
   const calls: Array<{ transport: string }> = []
-  const logger = { warn: vi.fn(), error: vi.fn() }
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
   const transport = createTransport({
     checkOrigin: (req, fn) => fn(null, isOriginAllowed(req, undefined)),
     runAuthHook: async (ctx) => {
@@ -47,6 +47,8 @@ async function start(opts: { authRequired?: boolean } = {}) {
     await session.update({ user: 'alice' })
     return 'ok'
   }))
+  // createApp matches by prefix (Nitro's router does not), so the probe goes first.
+  app.use('/socket.io/auth', transport.createAuthProbe())
   app.use('/socket.io/', transport.createHandler(engine))
   const server = http.createServer(toNodeListener(app))
   server.on('upgrade', wsAdapter(app.websocket).handleUpgrade)
@@ -141,7 +143,7 @@ describe('transport authentication', () => {
     t.hooks.push(() => {
       throw new Error('boom')
     })
-    expect(await t.rawUpgrade()).toBe(401)
+    expect(await t.rawUpgrade()).toBe(503)
     expect((await fetch(`${t.url}/socket.io/?EIO=4&transport=polling`)).status).toBe(403)
     expect(t.logger.error).toHaveBeenCalled()
   })
@@ -171,6 +173,68 @@ describe('transport authentication', () => {
     const res = await fetch(`${t.url}/socket.io/?EIO=4&transport=polling`, { headers })
     expect(res.status).toBe(403)
     expect(t.calls).toEqual([])
+  })
+
+  it('logs a refused credential at info and a refused origin at warn', async () => {
+    const t = await start({ authRequired: true })
+    await t.rawUpgrade()
+    await fetch(`${t.url}/socket.io/?EIO=4&transport=polling`)
+    expect(t.logger.info.mock.calls).toEqual([['Rejected WebSocket upgrade: Unauthorized'], ['Rejected polling handshake: Unauthorized']])
+    expect(t.logger.warn).not.toHaveBeenCalled()
+
+    await t.rawUpgrade({ origin: 'https://evil.test' })
+    expect(t.logger.warn).toHaveBeenCalledOnce()
+  })
+
+  describe('auth probe', () => {
+    it('answers what the handshake would: 401 with the reason, 204 for a user', async () => {
+      const t = await start({ authRequired: true })
+      t.hooks.push((ctx) => {
+        if (getCookie(ctx.event, 'who') === 'bob') ctx.user = { id: 'bob' }
+      })
+
+      const refused = await fetch(`${t.url}/socket.io/auth`)
+      expect(refused.status).toBe(401)
+      expect(await refused.json()).toEqual({ reason: 'Unauthorized' })
+
+      expect((await fetch(`${t.url}/socket.io/auth`, { headers: { cookie: 'who=bob' } })).status).toBe(204)
+      // The probe itself is not a rejected connection.
+      expect(t.logger.info).not.toHaveBeenCalled()
+      expect(t.seen).toEqual([])
+    })
+
+    it('answers 503 when the hook throws, so the client keeps retrying', async () => {
+      const t = await start({ authRequired: true })
+      t.hooks.push(() => {
+        throw new Error('session store down')
+      })
+
+      expect((await fetch(`${t.url}/socket.io/auth`)).status).toBe(503)
+    })
+
+    it('passes the reason of reject() and the handshake query to the hook', async () => {
+      const t = await start()
+      t.hooks.push((ctx) => {
+        if (new URL(ctx.req.url!, t.url).searchParams.get('token') !== 'good') ctx.reject('Bad token')
+      })
+
+      expect(await (await fetch(`${t.url}/socket.io/auth?token=bad`)).json()).toEqual({ reason: 'Bad token' })
+      expect((await fetch(`${t.url}/socket.io/auth?token=good`)).status).toBe(204)
+    })
+
+    it('lets an allowed origin read the answer, and a refused origin not', async () => {
+      const t = await start({ authRequired: true })
+
+      const allowed = await fetch(`${t.url}/socket.io/auth`, { headers: { origin: t.url } })
+      expect(allowed.status).toBe(401)
+      expect(allowed.headers.get('access-control-allow-origin')).toBe(t.url)
+      expect(allowed.headers.get('access-control-allow-credentials')).toBe('true')
+
+      const refused = await fetch(`${t.url}/socket.io/auth`, { headers: { origin: 'https://evil.test' } })
+      expect(refused.status).toBe(403)
+      expect(refused.headers.get('access-control-allow-origin')).toBeNull()
+      expect(t.calls).toHaveLength(1)
+    })
   })
 
   describe('ctx.event with h3 1.x helpers', () => {

@@ -7,6 +7,7 @@ import type { Socket } from 'socket.io-client'
 let hookHandlers: Array<(ctx: { auth: Record<string, unknown>, query: Record<string, string> }) => void | Promise<void>>
 let mockSocketUrl: string
 let loggerErrorSpy: ReturnType<typeof vi.fn>
+let unauthorized = vi.fn<(ctx: unknown) => void>()
 
 vi.mock('#app', () => ({
   defineNuxtPlugin: (factory: (nuxtApp: unknown) => unknown) => factory,
@@ -38,6 +39,7 @@ describe('plugin.client - auth passthrough', () => {
   beforeEach(async () => {
     vi.resetModules()
     hookHandlers = []
+    unauthorized = vi.fn<(ctx: unknown) => void>()
     capturedAuth = undefined
     capturedQuery = undefined
     loggerErrorSpy = vi.fn()
@@ -76,6 +78,7 @@ describe('plugin.client - auth passthrough', () => {
               await handler(ctx as { auth: Record<string, unknown>, query: Record<string, string> })
             }
           }
+          if (name === 'nuxt-realtime:unauthorized') unauthorized(ctx)
         }),
       },
     }
@@ -214,5 +217,86 @@ describe('plugin.client - auth passthrough', () => {
 
     socket.close()
     vi.unstubAllGlobals()
+  })
+
+  describe('a refused connection', () => {
+    const refuse = () => {
+      (io.engine as unknown as { opts: { allowRequest: (req: unknown, fn: (err: string, ok: boolean) => void) => void } })
+        .opts.allowRequest = (_req, fn) => fn('Unauthorized', false)
+    }
+
+    beforeEach(() => {
+      vi.stubGlobal('location', { href: `${mockSocketUrl}/page`, protocol: 'http:', host: new URL(mockSocketUrl).host })
+    })
+
+    afterEach(() => {
+      vi.unstubAllGlobals()
+    })
+
+    it('stops reconnecting and calls nuxt-realtime:unauthorized when the probe answers 401', async () => {
+      refuse()
+      const probe = vi.fn(async (_url: URL, _init?: RequestInit) => Response.json({ reason: 'expired' }, { status: 401 }))
+      vi.stubGlobal('fetch', probe)
+      hookHandlers.push((ctx) => {
+        ctx.query.token = 't1'
+      })
+
+      const socket = await loadPlugin()
+      await vi.waitFor(() => expect(unauthorized).toHaveBeenCalledWith({ reason: 'expired' }))
+
+      expect(socket.active).toBe(false)
+      // Same origin, path and query as the handshake, with the cookies.
+      expect(String(probe.mock.calls[0]![0])).toBe(`${mockSocketUrl}/socket.io/auth?token=t1`)
+      expect(probe.mock.calls[0]![1]).toEqual({ credentials: 'include' })
+    })
+
+    it('resolves a protocol-relative socket url against the page', async () => {
+      refuse()
+      const probe = vi.fn(async (_url: URL) => Response.json({}, { status: 401 }))
+      vi.stubGlobal('fetch', probe)
+      mockSocketUrl = mockSocketUrl.replace(/^http:/, '')
+
+      await loadPlugin()
+      await vi.waitFor(() => expect(unauthorized).toHaveBeenCalled())
+
+      expect(String(probe.mock.calls[0]![0])).toBe(`http:${mockSocketUrl}/socket.io/auth`)
+    })
+
+    it('ignores a 401 for an attempt that a newer attempt replaced', async () => {
+      refuse()
+      let answerFirst!: (response: Response) => void
+      const probe = vi.fn()
+        .mockReturnValueOnce(new Promise<Response>(resolve => (answerFirst = resolve)))
+        .mockResolvedValue(new Response(null, { status: 403 }))
+      vi.stubGlobal('fetch', probe)
+      let runs = 0
+      hookHandlers.push(() => void runs++)
+
+      const socket = await loadPlugin()
+      // The next attempt ran its auth hook, perhaps with fresh credentials.
+      await vi.waitFor(() => expect(runs).toBe(2), { timeout: 5000 })
+      answerFirst(Response.json({}, { status: 401 }))
+      await new Promise(resolve => setTimeout(resolve, 50))
+
+      expect(socket.active).toBe(true)
+      expect(unauthorized).not.toHaveBeenCalled()
+      socket.close()
+    })
+
+    it('keeps reconnecting when the probe does not answer 401', async () => {
+      refuse()
+      // An outage, a refused origin or an older server: the probe fails or answers something else.
+      const probe = vi.fn()
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockResolvedValue(new Response(null, { status: 403 }))
+      vi.stubGlobal('fetch', probe)
+
+      const socket = await loadPlugin()
+      await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(2), { timeout: 5000 })
+
+      expect(socket.active).toBe(true)
+      expect(unauthorized).not.toHaveBeenCalled()
+      socket.close()
+    })
   })
 })

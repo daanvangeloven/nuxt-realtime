@@ -1,6 +1,6 @@
 import { ServerResponse, type IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
-import { createEvent, defineEventHandler, type H3Event } from 'h3'
+import { createEvent, defineEventHandler, setResponseHeaders, setResponseStatus, type H3Event } from 'h3'
 import type { Server as Engine } from 'engine.io'
 
 export type TransportName = 'polling' | 'websocket'
@@ -14,6 +14,7 @@ export interface AuthenticateContext {
 }
 
 interface TransportLogger {
+  info: (...args: unknown[]) => void
   warn: (...args: unknown[]) => void
   error: (...args: unknown[]) => void
 }
@@ -41,7 +42,7 @@ interface WebSocketPeer {
   websocket: WebSocket
 }
 
-type AuthVerdict = { ok: true, user: unknown } | { ok: false, status: 401 | 403, reason: string }
+type AuthVerdict = { ok: true, user: unknown } | { ok: false, status: 401 | 403 | 503, reason: string }
 
 // Decides whether a connection may open, before polling gets a session or WebSocket a 101.
 export function createTransport({ checkOrigin, runAuthHook, authRequired, logger }: TransportOptions) {
@@ -72,7 +73,8 @@ export function createTransport({ checkOrigin, runAuthHook, authRequired, logger
     }
     catch (error) {
       logger.error('nuxt-realtime:authenticate hook failed:', error)
-      return { ok: false, status: 401, reason: 'Unauthorized' }
+      // An outage of what the hook checks against is not a refusal: the client keeps retrying.
+      return { ok: false, status: 503, reason: 'Authentication unavailable' }
     }
     if (rejected || (authRequired && ctx.user == null)) {
       return { ok: false, status: 401, reason: reason ?? 'Unauthorized' }
@@ -80,11 +82,17 @@ export function createTransport({ checkOrigin, runAuthHook, authRequired, logger
     return { ok: true, user: ctx.user }
   }
 
+  // A missing or expired credential is everyday traffic (a tab left open past its session), and every
+  // retry of such a client lands here. A refused origin is worth a warning.
+  const logRejected = (what: string, verdict: Extract<AuthVerdict, { ok: false }>) => {
+    logger[verdict.status === 401 ? 'info' : 'warn'](`Rejected ${what}: ${verdict.reason}`)
+  }
+
   // Engine.IO only calls allowRequest on the polling handshake.
   const allowRequest = (req: IncomingMessage, fn: (err: string | null | undefined, ok: boolean) => void) => {
     verify(req, 'polling').then((verdict) => {
       if (!verdict.ok) {
-        logger.warn(`Rejected polling handshake: ${verdict.reason}`)
+        logRejected('polling handshake', verdict)
         return fn(verdict.reason, false)
       }
       users.set(req, verdict.user)
@@ -108,9 +116,9 @@ export function createTransport({ checkOrigin, runAuthHook, authRequired, logger
         // only as a credential check: socket.data.user stays the polling handshake's principal.
         async upgrade(request: unknown) {
           const req = (request as UpgradeRequest)._req
-          const verdict = await verify(req, 'websocket').catch(() => ({ ok: false, status: 401, reason: 'Unauthorized' }) as AuthVerdict)
+          const verdict = await verify(req, 'websocket').catch(() => ({ ok: false, status: 503, reason: 'Authentication unavailable' }) as AuthVerdict)
           if (!verdict.ok) {
-            logger.warn(`Rejected WebSocket upgrade: ${verdict.reason}`)
+            logRejected('WebSocket upgrade', verdict)
             return new Response(null, { status: verdict.status })
           }
           users.set(req, verdict.user)
@@ -124,5 +132,30 @@ export function createTransport({ checkOrigin, runAuthHook, authRequired, logger
     })
   }
 
-  return { allowRequest, createHandler, userFor: (req: IncomingMessage) => users.get(req) }
+  // A browser cannot read the status of a refused WebSocket handshake. The client asks here whether its
+  // credentials are the reason, so it can stop retrying a 401 instead of treating it as an outage.
+  function createAuthProbe() {
+    return defineEventHandler(async (event) => {
+      const { req } = (event as unknown as { node: { req: IncomingMessage } }).node
+      // A plain HTTP request with the handshake's cookies and query, like the polling handshake.
+      const verdict = await verify(req, 'polling').catch(() => ({ ok: false, status: 503, reason: 'Authentication unavailable' }) as AuthVerdict)
+      // An allowed cross-origin client (`socketio.serverUrl`) must be able to read the answer.
+      if (req.headers.origin && (verdict.ok || verdict.status !== 403)) {
+        setResponseHeaders(event, {
+          'access-control-allow-origin': req.headers.origin,
+          'access-control-allow-credentials': 'true',
+          'vary': 'Origin',
+        })
+      }
+      setResponseHeaders(event, { 'cache-control': 'no-store' })
+      if (verdict.ok) {
+        setResponseStatus(event, 204)
+        return null
+      }
+      setResponseStatus(event, verdict.status)
+      return { reason: verdict.reason }
+    })
+  }
+
+  return { allowRequest, createHandler, createAuthProbe, userFor: (req: IncomingMessage) => users.get(req) }
 }
