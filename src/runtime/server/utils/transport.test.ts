@@ -143,7 +143,7 @@ describe('transport authentication', () => {
     t.hooks.push(() => {
       throw new Error('boom')
     })
-    expect(await t.rawUpgrade()).toBe(401)
+    expect(await t.rawUpgrade()).toBe(503)
     expect((await fetch(`${t.url}/socket.io/?EIO=4&transport=polling`)).status).toBe(403)
     expect(t.logger.error).toHaveBeenCalled()
   })
@@ -201,6 +201,15 @@ describe('transport authentication', () => {
       // The probe itself is not a rejected connection.
       expect(t.logger.info).not.toHaveBeenCalled()
       expect(t.seen).toEqual([])
+    })
+
+    it('answers 503 when the hook throws, so the client keeps retrying', async () => {
+      const t = await start({ authRequired: true })
+      t.hooks.push(() => {
+        throw new Error('session store down')
+      })
+
+      expect((await fetch(`${t.url}/socket.io/auth`)).status).toBe(503)
     })
 
     it('passes the reason of reject() and the handshake query to the hook', async () => {

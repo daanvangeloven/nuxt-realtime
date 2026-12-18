@@ -85,6 +85,8 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
   }
 
   let authCtx: ReturnType<typeof runAuthHook>
+  // Counts connection attempts, so a probe can tell whether a newer attempt started while it ran.
+  let attempts = 0
 
   // Defaults to window.location.host if no socket url is provided
   const socket: RealtimeSocket = io(socketUrl, {
@@ -102,6 +104,7 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
   // `opts.query`. The Manager keeps its own backoff and reconnect events.
   const open = socket.io.open.bind(socket.io)
   socket.io.open = socket.io.connect = (fn?: (err?: Error) => void) => {
+    attempts++
     authCtx = runAuthHook()
     authCtx.then((ctx) => {
       socket.io.opts.query = ctx.query
@@ -121,13 +124,17 @@ export default defineNuxtPlugin<{ realtimeSocket: RealtimeSocket, realtimeConnec
   socket.on('connect_error', async () => {
     // Not active: a Socket.IO middleware refused the connection, and the client already gave up.
     if (!socket.active) return
+    const attempt = attempts
     const { query } = await authCtx
+    // Resolved against the page, like Socket.IO does, so a protocol-relative `//host` works too.
+    const server = new URL(socketUrl || '', location.href)
+    server.protocol = server.protocol.replace(/^ws/, 'http')
     // Must match the server's probe route in socketio.ts.
-    const probe = new URL(`${(socketPath || '/socket.io').replace(/\/$/, '')}/auth`, (socketUrl || location.href).replace(/^ws/, 'http'))
+    const probe = new URL(`${(socketPath || '/socket.io').replace(/\/$/, '')}/auth`, server)
     for (const [name, value] of Object.entries(query)) probe.searchParams.set(name, value)
     const response = await fetch(probe, { credentials: 'include' }).catch(() => undefined)
-    // Reconnected or closed while the probe ran: nothing to stop.
-    if (response?.status !== 401 || !socket.active || socket.connected) return
+    // Closed, or a newer attempt (perhaps with fresh credentials) started while the probe ran: not ours to stop.
+    if (response?.status !== 401 || !socket.active || attempt !== attempts) return
 
     socket.disconnect()
     const { reason } = await response.json().catch(() => ({})) as { reason?: string }

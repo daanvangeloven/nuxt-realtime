@@ -76,6 +76,14 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions = {}
       options.onReconnecting?.(attemptNumber)
     }
 
+    // The plugin stopped retrying refused credentials. socket.disconnect() emits no `disconnect` when
+    // the socket never connected, so the status would stay `reconnecting`.
+    const offUnauthorized = useNuxtApp().hook('nuxt-realtime:unauthorized', () => {
+      connected.value = false
+      status.value = 'disconnected'
+      attempt.value = undefined
+    })
+
     // Register socket events
     socket.on('connect', onConnect)
     socket.on('disconnect', onDisconnect)
@@ -88,6 +96,7 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions = {}
     manager.on('reconnect_attempt', onReconnectAttempt)
 
     onUnmounted(() => {
+      offUnauthorized()
       socket.off('connect', onConnect)
       socket.off('disconnect', onDisconnect)
       socket.off('connect_error', onConnectError)

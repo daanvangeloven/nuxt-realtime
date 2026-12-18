@@ -42,7 +42,7 @@ interface WebSocketPeer {
   websocket: WebSocket
 }
 
-type AuthVerdict = { ok: true, user: unknown } | { ok: false, status: 401 | 403, reason: string }
+type AuthVerdict = { ok: true, user: unknown } | { ok: false, status: 401 | 403 | 503, reason: string }
 
 // Decides whether a connection may open, before polling gets a session or WebSocket a 101.
 export function createTransport({ checkOrigin, runAuthHook, authRequired, logger }: TransportOptions) {
@@ -73,7 +73,8 @@ export function createTransport({ checkOrigin, runAuthHook, authRequired, logger
     }
     catch (error) {
       logger.error('nuxt-realtime:authenticate hook failed:', error)
-      return { ok: false, status: 401, reason: 'Unauthorized' }
+      // An outage of what the hook checks against is not a refusal: the client keeps retrying.
+      return { ok: false, status: 503, reason: 'Authentication unavailable' }
     }
     if (rejected || (authRequired && ctx.user == null)) {
       return { ok: false, status: 401, reason: reason ?? 'Unauthorized' }
@@ -115,7 +116,7 @@ export function createTransport({ checkOrigin, runAuthHook, authRequired, logger
         // only as a credential check: socket.data.user stays the polling handshake's principal.
         async upgrade(request: unknown) {
           const req = (request as UpgradeRequest)._req
-          const verdict = await verify(req, 'websocket').catch(() => ({ ok: false, status: 401, reason: 'Unauthorized' }) as AuthVerdict)
+          const verdict = await verify(req, 'websocket').catch(() => ({ ok: false, status: 503, reason: 'Authentication unavailable' }) as AuthVerdict)
           if (!verdict.ok) {
             logRejected('WebSocket upgrade', verdict)
             return new Response(null, { status: verdict.status })
@@ -137,7 +138,7 @@ export function createTransport({ checkOrigin, runAuthHook, authRequired, logger
     return defineEventHandler(async (event) => {
       const { req } = (event as unknown as { node: { req: IncomingMessage } }).node
       // A plain HTTP request with the handshake's cookies and query, like the polling handshake.
-      const verdict = await verify(req, 'polling').catch(() => ({ ok: false, status: 401, reason: 'Unauthorized' }) as AuthVerdict)
+      const verdict = await verify(req, 'polling').catch(() => ({ ok: false, status: 503, reason: 'Authentication unavailable' }) as AuthVerdict)
       // An allowed cross-origin client (`socketio.serverUrl`) must be able to read the answer.
       if (req.headers.origin && (verdict.ok || verdict.status !== 403)) {
         setResponseHeaders(event, {

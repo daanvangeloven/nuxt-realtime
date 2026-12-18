@@ -225,6 +225,10 @@ describe('plugin.client - auth passthrough', () => {
         .opts.allowRequest = (_req, fn) => fn('Unauthorized', false)
     }
 
+    beforeEach(() => {
+      vi.stubGlobal('location', { href: `${mockSocketUrl}/page`, protocol: 'http:', host: new URL(mockSocketUrl).host })
+    })
+
     afterEach(() => {
       vi.unstubAllGlobals()
     })
@@ -244,6 +248,39 @@ describe('plugin.client - auth passthrough', () => {
       // Same origin, path and query as the handshake, with the cookies.
       expect(String(probe.mock.calls[0]![0])).toBe(`${mockSocketUrl}/socket.io/auth?token=t1`)
       expect(probe.mock.calls[0]![1]).toEqual({ credentials: 'include' })
+    })
+
+    it('resolves a protocol-relative socket url against the page', async () => {
+      refuse()
+      const probe = vi.fn(async (_url: URL) => Response.json({}, { status: 401 }))
+      vi.stubGlobal('fetch', probe)
+      mockSocketUrl = mockSocketUrl.replace(/^http:/, '')
+
+      await loadPlugin()
+      await vi.waitFor(() => expect(unauthorized).toHaveBeenCalled())
+
+      expect(String(probe.mock.calls[0]![0])).toBe(`http:${mockSocketUrl}/socket.io/auth`)
+    })
+
+    it('ignores a 401 for an attempt that a newer attempt replaced', async () => {
+      refuse()
+      let answerFirst!: (response: Response) => void
+      const probe = vi.fn()
+        .mockReturnValueOnce(new Promise<Response>(resolve => (answerFirst = resolve)))
+        .mockResolvedValue(new Response(null, { status: 403 }))
+      vi.stubGlobal('fetch', probe)
+      let runs = 0
+      hookHandlers.push(() => void runs++)
+
+      const socket = await loadPlugin()
+      // The next attempt ran its auth hook, perhaps with fresh credentials.
+      await vi.waitFor(() => expect(runs).toBe(2), { timeout: 5000 })
+      answerFirst(Response.json({}, { status: 401 }))
+      await new Promise(resolve => setTimeout(resolve, 50))
+
+      expect(socket.active).toBe(true)
+      expect(unauthorized).not.toHaveBeenCalled()
+      socket.close()
     })
 
     it('keeps reconnecting when the probe does not answer 401', async () => {
